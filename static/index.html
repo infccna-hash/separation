@@ -285,11 +285,17 @@
       <div class="actions"><button id="btnTestDs">Tester</button><span id="dsTest" class="muted"></span></div>
     </div>
     <div class="card">
-      <h2>Google Maps</h2>
-      <label class="blk">Clé API (Geocoding API activée) <input id="sGKey" placeholder="AIza…" autocomplete="off"></label>
+      <h2>Carte / Géocodage</h2>
+      <label class="blk">Service
+        <select id="sGProv">
+          <option value="nominatim">OpenStreetMap (gratuit, sans clé)</option>
+          <option value="google">Google Maps (clé API)</option>
+        </select>
+      </label>
+      <label class="blk">Clé API Google (seulement si Google Maps est choisi) <input id="sGKey" placeholder="AIza…" autocomplete="off"></label>
       <div class="row">
         <label>Distance max au centre <input id="sGKm" type="number" min="5" max="200"> km</label>
-        <label class="inline"><input type="checkbox" id="sGAuto"> Accepter automatiquement quand Google nomme la commune</label>
+        <label class="inline"><input type="checkbox" id="sGAuto"> Accepter automatiquement quand le service nomme la commune</label>
       </div>
       <div class="actions"><button id="btnTestG">Tester</button><span id="gTest" class="muted"></span></div>
     </div>

@@ -481,14 +481,19 @@ def ai(job_id: int, payload: dict = Body(default={})):
     return start_task(job_id, "ia", run_ai, scope, limit)
 
 
-# ------------------------------------------------------------------ Google Maps
+# ------------------------------------------------------------------ geocoding (Nominatim / Google Maps)
+def _geo_provider(s=None):
+    return ((s if s is not None else load_settings()).get("geo_provider") or "nominatim")
+
+
 def run_geo(job_id, prog, limit):
     s = load_settings()
     key = s.get("google_api_key")
+    prov = _geo_provider(s)
     ref = load_reference()
     if any(c.get("lat") is None for c in ref["communes"]):
         prog["message"] = "Localisation des centres de communes…"
-        geo_google.ensure_centroids(ref, key)
+        geo_google.ensure_centroids(ref, key, provider=prov)
         save_reference(ref)
     m = Matcher(ref, list_keywords())
     with connect() as con:
@@ -499,13 +504,25 @@ def run_geo(job_id, prog, limit):
     prog["message"] = ""
     wil = {c["code"]: c["wilaya"] for c in ref["communes"]}
     auto = bool(s.get("geo_auto_accept"))
+    err_streak = 0
     for i, r in enumerate(rs):
-        g = geo_google.locate(r["address"], ref, m, key, float(s.get("geo_max_km") or 45))
+        try:
+            g = geo_google.locate(r["address"], ref, m, key, float(s.get("geo_max_km") or 45), provider=prov)
+        except Exception as e:  # noqa: BLE001
+            err_streak += 1
+            with connect() as con:
+                con.execute("UPDATE rows SET geo_code='', geo_label=? WHERE job_id=? AND idx=?",
+                            ("erreur : " + str(e)[:160], job_id, r["idx"]))
+            prog["done"] = i + 1
+            if err_streak >= 3:
+                raise RuntimeError("Géocodage interrompu : " + str(e)[:200])
+            continue
+        err_streak = 0
         with connect() as con:
             if g:
                 con.execute("UPDATE rows SET geo_lat=?, geo_lng=?, geo_code=?, geo_label=?, geo_dist=? WHERE job_id=? AND idx=?",
                             (g["lat"], g["lng"], g["code"], f'{g["label"]} — {g["how"]}', g["dist"], job_id, r["idx"]))
-                if auto and g["code"] and g["how"].startswith("Google:"):
+                if auto and g["code"] and g["how"].startswith(("Google:", "OSM:")):
                     con.execute("UPDATE rows SET final_code=?, final_wilaya=?, decided_by='GEO', needs_review=0"
                                 " WHERE job_id=? AND idx=? AND decided_by<>'MANUEL'",
                                 (g["code"], wil[g["code"]], job_id, r["idx"]))
@@ -518,7 +535,8 @@ def run_geo(job_id, prog, limit):
 @app.post("/api/jobs/{job_id}/geo")
 def geo(job_id: int, payload: dict = Body(default={})):
     _job(job_id)
-    if not load_settings().get("google_api_key"):
+    s = load_settings()
+    if _geo_provider(s) == "google" and not s.get("google_api_key"):
         raise HTTPException(400, "Ajoutez d'abord votre clé Google Maps dans Paramètres.")
     return start_task(job_id, "geo", run_geo, int(payload.get("limit", 1000)))
 
@@ -670,8 +688,9 @@ def settings_test(payload: dict = Body(...)):
             r = ai_deepseek.test_connection(s)
             return {"ok": bool(r and r.get("code") == "0319"), "detail": r}
         if which == "google":
-            g = geo_google.geocode("Aflou, Algérie", s.get("google_api_key"))
-            return {"ok": bool(g), "detail": g}
+            prov = _geo_provider(s)
+            g = geo_google.geocode("Aflou, Algérie", s.get("google_api_key"), provider=prov)
+            return {"ok": bool(g), "detail": g, "provider": prov}
     except Exception as e:  # noqa: BLE001
         return {"ok": False, "detail": str(e)}
     raise HTTPException(400, "?")

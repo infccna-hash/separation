@@ -24,7 +24,7 @@ To try it without real data: `python exemples/make_sample.py` creates `exemples/
 3. **Mots-clés & apprentissage** — the app learns neighbourhoods / douars / cités that your confirmed records
    always place in the same commune (e.g. *Hai Rahmania → Aflou*). Tick, add, re-run. You can also type your own
    keywords (Arabic or French) and test any address live.
-4. **DeepSeek** and **Google Maps** (optional, *Résultats* tab) — suggestions for the remaining hard cases.
+4. **DeepSeek** and the **map** (OpenStreetMap by default, or Google Maps — optional, *Résultats* tab) — suggestions for the remaining hard cases.
 5. **Vérification** — accept a suggestion in one click, pick the commune, or bulk-assign.
 6. **Export** — `*_AFLOU.dbf/.xlsx`, `*_LAGHOUAT…`, `*_A_VERIFIER…`, `*_AUTRE…`, a report workbook and a zip.
 
@@ -80,7 +80,8 @@ The address reader handles French/Arabic, missing accents, `أ/ا`, `ة/ه`, glu
   the new codes 5901–5912 as provided by the agency — check them against the Journal officiel. Typed 59xx codes
   are recognised. Add spellings, other codes your
   system uses (e.g. a CNR internal code), and the new official codes once published.
-- **Paramètres**: DeepSeek key (model `deepseek-flash` by default) and Google Maps key (Geocoding API).
+- **Paramètres**: DeepSeek key (model `deepseek-flash` by default), and the map service: **OpenStreetMap
+  (Nominatim, free, no key — default)** or **Google Maps** (Geocoding API, billing-enabled key).
   Only the row number, the typed code and the address text are sent — never names, pension numbers, NIN or amounts.
   Keys are stored in `data/settings.json`.
 

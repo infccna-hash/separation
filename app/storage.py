@@ -26,6 +26,7 @@ DEFAULT_SETTINGS = {
     "ai_batch_size": 40,
     "ai_auto_accept": 90,
     "google_api_key": "",
+    "geo_provider": "nominatim",
     "geo_max_km": 45,
     "geo_auto_accept": False,
 }

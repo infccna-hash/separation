@@ -161,7 +161,7 @@ $("#btnAnalyze").addEventListener("click", safe(async () => {
 }));
 
 /* ---------------------------------------------------------------- background tasks */
-const KIND = { analyse: "Analyse", ia: "DeepSeek", geo: "Google Maps" };
+const KIND = { analyse: "Analyse", ia: "DeepSeek", geo: "Carte" };
 function pollTask(onDone) {
   clearInterval(S.polling);
   const bar = $("#taskBar");
@@ -274,8 +274,11 @@ function rowHtml(r) {
   if (r.hint_info) sugg += `<div class="who" title="Colonne indice">indice : ${esc(r.hint_info)}</div>`;
   if (r.ai_code) sugg += `<button class="chip ai" data-acc="${r.ai_code}" data-idx="${r.idx}" title="${esc(r.ai_reason)}">IA : ${esc(cname(r.ai_code))} <span class="sc">${r.ai_conf}%</span></button>`;
   else if (r.ai_conf === 0) sugg += `<span class="chip ai" title="${esc(r.ai_reason)}">IA : incertain</span>`;
-  if (r.geo_code) sugg += `<button class="chip geo" data-acc="${r.geo_code}" data-idx="${r.idx}" title="${esc(r.geo_label)}">Maps : ${esc(cname(r.geo_code))}</button>`;
-  else if (r.geo_label) sugg += `<span class="chip geo" title="${esc(r.geo_label)}">Maps : ${r.geo_label === "introuvable" ? "introuvable" : "hors zone"}</span>`;
+  if (r.geo_code) sugg += `<button class="chip geo" data-acc="${r.geo_code}" data-idx="${r.idx}" title="${esc(r.geo_label)}">Carte : ${esc(cname(r.geo_code))}</button>`;
+  else if (r.geo_label) {
+    const gl = String(r.geo_label).startsWith("erreur") ? "erreur" : (r.geo_label === "introuvable" ? "introuvable" : "hors zone");
+    sugg += `<span class="chip geo" title="${esc(r.geo_label)}">Carte : ${gl}</span>`;
+  }
   const gm = `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(r.address + ", Algérie")}`;
   const val = decided ? (r.final_wilaya === "AUTRE" ? "AUTRE" : r.final_code) : "";
   const opts = S.communeOptions.replace(`value="${val}"`, `value="${val}" selected`);
@@ -456,12 +459,14 @@ const loadSettings = safe(async () => {
   $("#sDsKey").value = s.deepseek_api_key; $("#sDsModel").value = s.deepseek_model; $("#sDsUrl").value = s.deepseek_base_url;
   $("#sDsBatch").value = s.ai_batch_size; $("#sDsAuto").value = s.ai_auto_accept;
   $("#sGKey").value = s.google_api_key; $("#sGKm").value = s.geo_max_km; $("#sGAuto").checked = !!s.geo_auto_accept;
+  $("#sGProv").value = s.geo_provider || "nominatim";
 });
 async function saveSettings() {
   await api("/api/settings", { method: "PUT", json: {
     deepseek_api_key: $("#sDsKey").value, deepseek_model: $("#sDsModel").value.trim(), deepseek_base_url: $("#sDsUrl").value.trim(),
     ai_batch_size: +$("#sDsBatch").value, ai_auto_accept: +$("#sDsAuto").value,
-    google_api_key: $("#sGKey").value, geo_max_km: +$("#sGKm").value, geo_auto_accept: $("#sGAuto").checked } });
+    google_api_key: $("#sGKey").value, geo_max_km: +$("#sGKm").value, geo_auto_accept: $("#sGAuto").checked,
+    geo_provider: $("#sGProv").value } });
 }
 $("#btnSaveSettings").addEventListener("click", safe(async () => { await saveSettings(); await loadSettings(); $("#setSaved").textContent = "Enregistré ✓"; toast("Paramètres enregistrés"); }));
 const testConn = (which, out) => safe(async () => {
