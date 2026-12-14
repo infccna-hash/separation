@@ -80,10 +80,34 @@ def init_db():
 # ------------------------------------------------------------ JSON files
 def load_reference():
     if REF_PATH.exists():
-        return json.loads(REF_PATH.read_text(encoding="utf-8"))
+        ref = json.loads(REF_PATH.read_text(encoding="utf-8"))
+        if _fill_defaults(ref):
+            save_reference(ref)
+        return ref
     ref = default_reference()
     save_reference(ref)
     return ref
+
+
+def _fill_defaults(ref):
+    """Add values introduced in newer versions (new codes, daïras) where the user left them empty."""
+    d = default_reference()
+    by = {c["code"]: c for c in d["communes"]}
+    changed = False
+    for c in ref.get("communes", []):
+        dc = by.get(c.get("code"))
+        if not dc:
+            continue
+        for k in ("new_code", "daira"):
+            if not c.get(k) and dc.get(k):
+                c[k] = dc[k]
+                changed = True
+    wc = ref.setdefault("wilaya_codes", {})
+    for k, v in d["wilaya_codes"].items():
+        if not wc.get(k) and v:
+            wc[k] = v
+            changed = True
+    return changed
 
 
 def save_reference(ref):

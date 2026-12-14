@@ -27,7 +27,7 @@ class Matcher:
         self.code_index = {}
         for c in reference["communes"]:
             self.code_index[norm_code(c["code"])] = c["code"]
-            for alt in c.get("alt_codes") or []:
+            for alt in [*(c.get("alt_codes") or []), c.get("new_code") or ""]:
                 n = norm_code(alt)
                 if n:
                     self.code_index[n] = c["code"]
@@ -196,8 +196,12 @@ class Matcher:
         }
 
         if kind == "hors":
-            out.update(status=HORS_WILAYA, final_code="", final_wilaya="AUTRE", confidence=90,
-                       needs_review=False)
+            if d and dscore >= 85 and not det["ambiguous"]:
+                # code of another wilaya but the address clearly names one of ours: let a human decide
+                out.update(status=CONFLIT, final_code="", final_wilaya="", confidence=30, needs_review=True)
+            else:
+                out.update(status=HORS_WILAYA, final_code="", final_wilaya="AUTRE", confidence=90,
+                           needs_review=False)
             return out
 
         if code:

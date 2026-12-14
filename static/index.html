@@ -114,7 +114,7 @@
           <li><b>ADRESSE SEULE</b> : code absent ou invalide, la commune vient de l'adresse.</li>
           <li><b>CONFLIT</b> : code et adresse pointent vers des wilayas différentes → à vérifier.</li>
           <li><b>INCONNU</b> : rien d'exploitable → à vérifier.</li>
-          <li><b>HORS WILAYA</b> : code d'une autre wilaya (ex. 17xx).</li>
+          <li><b>HORS WILAYA</b> : code d'une autre wilaya (ex. 17xx) et l'adresse ne cite aucune commune de Laghouat / Aflou. Si l'adresse en cite une, la ligne passe en CONFLIT.</li>
         </ul></details>
     </div>
     <div class="card">
@@ -229,7 +229,7 @@
 <section id="tab-export" class="tab">
   <div class="card narrow">
     <h2>Exporter</h2>
-    <p class="muted">Un fichier par wilaya (Aflou, Laghouat), un fichier « À vérifier », un fichier « Hors wilaya » et un rapport Excel. Les colonnes d'origine sont conservées, avec en plus : NV_WILAYA, NV_CODE, NV_COMMUN, NV_CODOFF, STATUT, DECIDE_PAR, CONFIANCE.</p>
+    <p class="muted">Un fichier par wilaya (Aflou, Laghouat), un fichier « À vérifier », un fichier « Hors wilaya » et un rapport Excel. Les colonnes d'origine sont conservées, avec en plus : NV_WILAYA, NV_CODE, NV_COMMUN, NV_CODOFF (nouveau code 59xx), NV_DAIRA, STATUT, DECIDE_PAR, CONFIANCE.</p>
     <div class="checks">
       <label><input type="checkbox" id="xDbf" checked> DBF (même structure et encodage que l'original)</label>
       <label><input type="checkbox" id="xXlsx" checked> Excel</label>

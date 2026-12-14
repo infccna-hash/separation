@@ -618,7 +618,7 @@ def settings_test(payload: dict = Body(...)):
 
 
 # ------------------------------------------------------------------ export
-NEW_FIELDS = [("NV_WILAYA", 10), ("NV_CODE", 6), ("NV_COMMUN", 30), ("NV_CODOFF", 8),
+NEW_FIELDS = [("NV_WILAYA", 10), ("NV_CODE", 6), ("NV_COMMUN", 30), ("NV_CODOFF", 8), ("NV_DAIRA", 20),
               ("STATUT", 14), ("DECIDE_PAR", 8), ("CONFIANCE", 3)]
 
 
@@ -630,6 +630,7 @@ def _new_values(r, by_code, fix_code):
         "NV_CODE": r["final_code"] or "",
         "NV_COMMUN": c["name_fr"] if c else "",
         "NV_CODOFF": (c.get("new_code") or "") if c else "",
+        "NV_DAIRA": (c.get("daira") or "") if c else "",
         "STATUT": r["status"],
         "DECIDE_PAR": r["decided_by"] or "",
         "CONFIANCE": str(r["confidence"] if r["confidence"] is not None else ""),

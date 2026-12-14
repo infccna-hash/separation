@@ -401,14 +401,15 @@ function renderRef() {
   if (!S.ref) return;
   $("#wcAflou").value = S.ref.wilaya_codes?.AFLOU || "";
   $("#wcLaghouat").value = S.ref.wilaya_codes?.LAGHOUAT || "";
-  $("#refTable").innerHTML = `<thead><tr><th>Code</th><th>Autres codes</th><th>Nom</th><th>الاسم</th><th>Wilaya</th><th>Nouveau code officiel</th><th>Orthographes rencontrées (séparées par ; )</th><th>Lat</th><th>Lng</th></tr></thead><tbody>` +
+  $("#refTable").innerHTML = `<thead><tr><th>Code</th><th>Autres codes</th><th>Nom</th><th>الاسم</th><th>Wilaya</th><th>Nouveau code</th><th>Daïra</th><th>Orthographes rencontrées (séparées par ; )</th><th>Lat</th><th>Lng</th></tr></thead><tbody>` +
     S.ref.communes.map((c, i) => `<tr data-i="${i}">
       <td><input data-f="code" value="${esc(c.code)}" style="width:62px"></td>
       <td><input data-f="alt_codes" value="${esc((c.alt_codes || []).join("; "))}" style="width:90px"></td>
       <td><input data-f="name_fr" value="${esc(c.name_fr)}"></td>
       <td><input data-f="name_ar" value="${esc(c.name_ar)}" dir="rtl"></td>
       <td><select data-f="wilaya"><option ${c.wilaya === "AFLOU" ? "selected" : ""}>AFLOU</option><option ${c.wilaya === "LAGHOUAT" ? "selected" : ""}>LAGHOUAT</option></select></td>
-      <td><input data-f="new_code" value="${esc(c.new_code || "")}" style="width:80px"></td>
+      <td><input data-f="new_code" value="${esc(c.new_code || "")}" style="width:70px"></td>
+      <td><input data-f="daira" value="${esc(c.daira || "")}" style="width:120px"></td>
       <td style="min-width:340px"><textarea data-f="variants" dir="auto">${esc((c.variants || []).join("; "))}</textarea></td>
       <td><input data-f="lat" value="${c.lat ?? ""}" style="width:82px"></td>
       <td><input data-f="lng" value="${c.lng ?? ""}" style="width:82px"></td></tr>`).join("") + "</tbody>";

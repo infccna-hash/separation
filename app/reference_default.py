@@ -69,6 +69,16 @@ DEFAULT_COMMUNES = [
      ["sidi bouzid", "si bouzid", "sidi bouzide", "sidibouzid", "سيدي بوزيد"]),
 ]
 
+# New numbering after the split (wilaya 59). Provided by the agency, editable in
+# the "Référentiel" page: verify against the Journal officiel before relying on it.
+NEW_CODES = {"0319": "5901", "0310": "5902", "0311": "5903", "0312": "5904", "0313": "5905", "0314": "5906",
+             "0315": "5907", "0316": "5908", "0317": "5909", "0321": "5910", "0322": "5911", "0324": "5912"}
+DAIRAS = {"0319": "Aflou", "0316": "Aflou", "0324": "Aflou",
+          "0313": "Brida", "0315": "Brida", "0317": "Brida",
+          "0310": "Gueltat Sidi Saad", "0311": "Gueltat Sidi Saad", "0312": "Gueltat Sidi Saad",
+          "0321": "Oued Morra", "0322": "Oued Morra",
+          "0314": "El Ghicha"}
+
 # Names that very often appear in an address as the WILAYA (or daïra), not the
 # commune of residence. When another commune is also found in the same address,
 # these lose.
@@ -84,7 +94,8 @@ def default_reference():
                 "name_fr": fr,
                 "name_ar": ar,
                 "wilaya": w,
-                "new_code": "",           # official code after the split, once published
+                "new_code": NEW_CODES.get(code, ""),   # code after the split
+                "daira": DAIRAS.get(code, ""),
                 "variants": variants,
                 "weak": code in WEAK_NAMES,
                 "lat": None,
@@ -92,5 +103,5 @@ def default_reference():
             }
             for code, fr, ar, w, variants in DEFAULT_COMMUNES
         ],
-        "wilaya_codes": {AFLOU: "", LAGHOUAT: "03"},
+        "wilaya_codes": {AFLOU: "59", LAGHOUAT: "03"},
     }

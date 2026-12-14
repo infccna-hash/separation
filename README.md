@@ -28,7 +28,7 @@ To try it without real data: `python exemples/make_sample.py` creates `exemples/
 5. **Vérification** — accept a suggestion in one click, pick the commune, or bulk-assign.
 6. **Export** — `*_AFLOU.dbf/.xlsx`, `*_LAGHOUAT…`, `*_A_VERIFIER…`, `*_AUTRE…`, a report workbook and a zip.
 
-New columns added to every output: `NV_WILAYA, NV_CODE, NV_COMMUN, NV_CODOFF, STATUT, DECIDE_PAR, CONFIANCE`.
+New columns added to every output: `NV_WILAYA, NV_CODE, NV_COMMUN, NV_CODOFF` (new code, e.g. 5901), `NV_DAIRA, STATUT, DECIDE_PAR, CONFIANCE`.
 Re-running the analysis keeps every manual / AI / Maps decision.
 
 ## How a record is decided
@@ -37,11 +37,15 @@ Re-running the analysis keeps every manual / AI / Maps decision.
 |---|---|---|
 | CONFIRME | code and address name the same commune | its wilaya |
 | CODE_SEUL | valid code, address names no commune | its wilaya |
-| MEME_WILAYA | code ≠ address but both in the same new wilaya | that wilaya |
+| MEME_WILAYA | code ≠ address but both in the same new wilaya | that wilaya (NV_CODE follows the typed code) |
 | ADRESSE_SEULE | no/invalid code, commune read from the address | its wilaya (review if unsure) |
 | CONFLIT | code and address point to different wilayas | À vérifier |
 | INCONNU | nothing usable | À vérifier |
-| HORS_WILAYA | code of another wilaya (e.g. 17xx) | Hors wilaya |
+| HORS_WILAYA | code of another wilaya (e.g. 17xx) and no local commune in the address | Hors wilaya |
+
+A code of another wilaya whose address names a Laghouat/Aflou commune becomes CONFLIT. A keyword that
+contradicts the typed code across wilayas also gives CONFLIT (flagged, not silently overridden) — a wave of
+CONFLITs after adding keywords usually means one keyword is wrong.
 
 The address reader handles French/Arabic, missing accents, `أ/ا`, `ة/ه`, glued words (`Ainsidiali`), typos
 (`Afflou`, `Sebguague`), abbreviations (`O. Mzi`, `Si`, `Hdj`), and knows that *Laghouat* / *Aflou* written after
@@ -49,7 +53,9 @@ The address reader handles French/Arabic, missing accents, `أ/ا`, `ة/ه`, glu
 
 ## Settings
 
-- **Référentiel**: the 24 communes (law 26-06 of 4 April 2026: 12 go to Aflou). Add spellings, other codes your
+- **Référentiel**: the 24 communes (law 26-06 of 4 April 2026: 12 go to Aflou, wilaya 59), with daïras and
+  the new codes 5901–5912 as provided by the agency — check them against the Journal officiel. Typed 59xx codes
+  are recognised. Add spellings, other codes your
   system uses (e.g. a CNR internal code), and the new official codes once published.
 - **Paramètres**: DeepSeek key (model `deepseek-flash` by default) and Google Maps key (Geocoding API).
   Only the row number, the typed code and the address text are sent — never names, pension numbers, NIN or amounts.
