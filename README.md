@@ -55,6 +55,8 @@ Without Docker (Linux): `./run-server.sh` (same thing, port 8000).
   it for 10 minutes.
 - Delete `data/admin_password.txt` after the first login.
 - DeepSeek / Google keys are only visible to admins, masked.
+- OpenStreetMap Nominatim: an optional contact address for its usage policy goes in the environment variable
+  `SEPARATION_NOMINATIM_CONTACT`, never in the code.
 
 On the laptop (`run.bat` / `run.sh`) nothing changes: local mode, no login, listening on 127.0.0.1 only.
 

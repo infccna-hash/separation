@@ -10,6 +10,7 @@ services:
       # SEPARATION_ADMIN_PASSWORD: "choose-a-long-password"   # optional: set the first admin password yourself
       # SEPARATION_HTTPS: "1"                                  # set to 1 when served over HTTPS (secure cookie)
       SEPARATION_SESSION_HOURS: "12"
+      # SEPARATION_NOMINATIM_CONTACT: ""                       # optional contact address sent to OpenStreetMap Nominatim
     volumes:
       - ./data:/app/data
     ports:

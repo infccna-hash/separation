@@ -9,6 +9,7 @@ same address is never paid for (or rate-limited) twice.
 """
 import json
 import math
+import os
 import re
 import threading
 import time
@@ -21,7 +22,11 @@ URL = "https://maps.googleapis.com/maps/api/geocode/json"
 VAGUE_TYPES = {"country", "administrative_area_level_1"}
 
 NOMINATIM_URL = "https://nominatim.openstreetmap.org/search"
-NOMINATIM_UA = "SeparationLaghouatAflou/1.0 (local desktop app; contact: inf.ccna@gmail.com)"
+# Nominatim asks for an identifying User-Agent. The contact address is read from the environment
+# (SEPARATION_NOMINATIM_CONTACT) so no personal address is ever stored in the source code.
+_contact = os.environ.get("SEPARATION_NOMINATIM_CONTACT", "").strip()
+NOMINATIM_UA = "SeparationLaghouatAflou/1.0 (+https://github.com/infccna-hash/separation" + (
+    f"; contact: {_contact})" if _contact else ")")
 NOMINATIM_GAP = 1.1  # seconds between two calls (usage policy: max 1/s)
 _nominatim_lock = threading.Lock()
 _nominatim_last = [0.0]
