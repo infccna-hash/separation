@@ -34,6 +34,7 @@ function showTab(name) {
   if (name === "carte") loadMap();
   if (name === "referentiel") renderRef();
   if (name === "parametres") loadSettings();
+  if (name === "export") fillWindev();
   if (name === "equipe") loadTeam();
   if (name === "stats") loadStats();
   location.hash = name;
@@ -96,12 +97,41 @@ const drop = $("#drop");
 drop.addEventListener("drop", (ev) => { ev.preventDefault(); if (ev.dataTransfer.files[0]) upload(ev.dataTransfer.files[0]); });
 $("#fileInput").addEventListener("change", (e) => e.target.files[0] && upload(e.target.files[0]));
 
+function showBar(kind, msg, pct, count) {
+  $("#taskBar").classList.remove("hidden");
+  $("#taskKind").textContent = kind;
+  $("#taskMsg").textContent = msg;
+  $("#taskProg").style.width = pct + "%";
+  $("#taskCount").textContent = count || "";
+}
+function uploadWithProgress(fd) {
+  return new Promise((resolve, reject) => {
+    const x = new XMLHttpRequest();
+    x.open("POST", "/api/upload");
+    x.upload.onprogress = (e) => {
+      if (!e.lengthComputable) return;
+      const pct = Math.round((100 * e.loaded) / e.total);
+      showBar("Envoi", "du fichier", pct, `${(e.loaded / 1048576).toFixed(1)} / ${(e.total / 1048576).toFixed(1)} Mo`);
+      if (pct >= 100) showBar("Lecture", "du fichier et détection des colonnes…", 100, "");
+    };
+    x.onload = () => {
+      $("#taskBar").classList.add("hidden");
+      let d = null;
+      try { d = JSON.parse(x.responseText); } catch {}
+      if (x.status === 401) { location.href = "/login.html"; return; }
+      if (x.status >= 200 && x.status < 300) resolve(d);
+      else reject(new Error((d && d.detail) || `Erreur ${x.status}`));
+    };
+    x.onerror = () => { $("#taskBar").classList.add("hidden"); reject(new Error("Envoi interrompu")); };
+    x.send(fd);
+  });
+}
 const upload = safe(async (file) => {
-  toast("Lecture du fichier…");
   const fd = new FormData();
   fd.append("file", file);
   fd.append("encoding", $("#encUpload").value);
-  const d = await api("/api/upload", { method: "POST", body: fd });
+  showBar("Envoi", "du fichier", 0, "");
+  const d = await uploadWithProgress(fd);
   S.job = d.job;
   try { localStorage.setItem("job", d.job.id); } catch {}
   setCurrent();
@@ -163,7 +193,7 @@ $("#btnAnalyze").addEventListener("click", safe(async () => {
 }));
 
 /* ---------------------------------------------------------------- background tasks */
-const KIND = { analyse: "Analyse", ia: "DeepSeek", geo: "Carte" };
+const KIND = { analyse: "Analyse", ia: "DeepSeek", geo: "Carte", export: "Export" };
 function pollTask(onDone) {
   clearInterval(S.polling);
   const bar = $("#taskBar");
@@ -185,7 +215,7 @@ function pollTask(onDone) {
     else if (t.state === "done") {
       toast(`${KIND[t.kind] || "Tâche"} terminée`);
       S.job.analyzed = 1;
-      if (onDone) onDone();
+      if (onDone) onDone(t);
       refreshCurrent();
     }
   };
@@ -405,12 +435,40 @@ const loadMap = safe(async () => {
 $("#btnExport").addEventListener("click", safe(async () => {
   if (!S.job?.analyzed) return toast("Analysez un fichier d'abord", true);
   const formats = [$("#xDbf").checked && "dbf", $("#xXlsx").checked && "xlsx"].filter(Boolean);
-  const d = await api(`/api/jobs/${S.job.id}/export`, { method: "POST", json: { formats, fix_code: $("#xFix").checked } });
+  const windev = { enabled: $("#wdOn").checked, table: $("#wdTable").value.trim(), key: $("#wdKey").value,
+    code_field: $("#wdCode").value, wilaya_field: $("#wdWil").value.trim(),
+    target: ($("input[name=wdTarget]:checked") || {}).value || "old" };
+  try { localStorage.setItem("wd_" + S.job.id, JSON.stringify(windev)); } catch {}
+  $("#btnExport").disabled = true;
+  $("#exportResult").innerHTML = '<p class="muted">Génération en cours… la barre en haut de la page montre l\'avancement.</p>';
+  await api(`/api/jobs/${S.job.id}/export`, { method: "POST", json: { formats, fix_code: $("#xFix").checked, windev } });
+  pollTask((t) => { $("#btnExport").disabled = false; if (t.result) showExport(t.result); });
+  setTimeout(() => { if ($("#taskBar").classList.contains("hidden")) $("#btnExport").disabled = false; }, 4000);
+}));
+function showExport(d) {
+  const wd = d.windev;
   $("#exportResult").innerHTML = `<p>${Object.entries(d.counts).map(([k, v]) => `<span class="b ${k}">${WIL_LABEL[k]} ${fmt(v)}</span>`).join(" ")}</p>
     ${d.corrections ? `<p class="muted small">${fmt(d.corrections)} codes à corriger dans la base d'origine : voir le fichier CORRECTIONS.</p>` : ""}
     ${d.counts.A_VERIFIER ? `<p class="muted small">${fmt(d.counts.A_VERIFIER)} lignes restent à vérifier : elles sont dans le fichier A_VERIFIER, pas dans les fichiers des wilayas.</p>` : ""}
+    ${wd ? (wd.error ? `<p class="b rev" style="white-space:normal">${esc(wd.error)}</p>` :
+      `<p class="muted small">WinDev : ${fmt(wd.applied)} corrections pour ${esc(wd.table)}.${esc(wd.code_field)} (clé ${esc(wd.key)}${wd.key_numeric ? ", numérique" : ""})${wd.skipped_keys ? ` · <b>${fmt(wd.skipped_keys)} exclues</b> : clé vide ou en double` : ""}.</p>`) : ""}
     <div class="files">${d.files.map((f) => `<a href="/api/download/${S.job.id}/${encodeURIComponent(f)}" download><span>${esc(f)}</span><span>Télécharger ↓</span></a>`).join("")}</div>`;
-}));
+}
+function fillWindev() {
+  if (!S.job) return;
+  let saved = {};
+  try { saved = JSON.parse(localStorage.getItem("wd_" + S.job.id) || "{}"); } catch {}
+  const cols = S.job.columns || [];
+  const opts = (sel) => cols.map((c) => `<option ${c === sel ? "selected" : ""}>${esc(c)}</option>`).join("");
+  $("#wdKey").innerHTML = `<option value="">(choisir)</option>` + opts(saved.key || S.job.id_col);
+  $("#wdCode").innerHTML = `<option value="">(choisir)</option>` + opts(saved.code_field || S.job.code_col);
+  $("#wdTable").value = saved.table || "";
+  $("#wdWil").value = saved.wilaya_field || "";
+  if (saved.enabled === false) $("#wdOn").checked = false;
+  const r = $(`input[name=wdTarget][value="${saved.target || "old"}"]`);
+  if (r) r.checked = true;
+}
+$("#wdOn").addEventListener("change", () => $("#wdBox").classList.toggle("hidden", !$("#wdOn").checked));
 
 /* ---------------------------------------------------------------- referential */
 function renderRef() {

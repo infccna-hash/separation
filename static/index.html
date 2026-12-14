@@ -250,6 +250,22 @@
       <label><input type="checkbox" id="xXlsx" checked> Excel</label>
       <label><input type="checkbox" id="xFix"> Corriger aussi la colonne code commune d'origine</label>
     </div>
+
+    <h2 class="mt">Renvoyer les corrections vers l'application WinDev</h2>
+    <p class="muted">Pour corriger la base d'origine dans l'application, l'export ajoute trois fichiers : la liste des corrections (CSV), un script SQL pour le Centre de Contrôle HFSQL, et une procédure WLanguage prête à adapter. Chaque fiche n'est modifiée que si son code est encore celui de l'export : relancer ne change rien, et une fiche corrigée entre-temps n'est pas écrasée.</p>
+    <label class="inline" style="margin:6px 0 10px"><input type="checkbox" id="wdOn" checked> Générer les fichiers pour WinDev / HFSQL</label>
+    <div class="mapgrid" id="wdBox">
+      <label>Fichier de données (table) <input id="wdTable" placeholder="ex. PENSION"></label>
+      <label>Rubrique clé (identifiant unique) <select id="wdKey"></select></label>
+      <label>Rubrique code commune <select id="wdCode"></select></label>
+      <label>Rubrique wilaya (facultatif) <input id="wdWil" placeholder="ex. CODE_WIL"></label>
+    </div>
+    <div class="checks" style="margin-top:10px">
+      <label><input type="radio" name="wdTarget" value="old" checked> Écrire le code corrigé actuel (ex. 0302, 0319)</label>
+      <label><input type="radio" name="wdTarget" value="new"> Écrire le nouveau code (5901–5912 pour Aflou, 03xx pour Laghouat)</label>
+    </div>
+    <p class="muted small">Les noms doivent être ceux de l'analyse HFSQL de l'application. Par défaut, ce sont les noms des colonnes du fichier exporté.</p>
+
     <div class="actions"><button class="primary" id="btnExport">Générer les fichiers</button></div>
     <div id="exportResult"></div>
   </div>

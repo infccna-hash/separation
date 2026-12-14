@@ -14,7 +14,7 @@ from fastapi import Body, FastAPI, File, Form, HTTPException, Request, UploadFil
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 
-from . import ai_deepseek, auth, geo_google
+from . import ai_deepseek, auth, geo_google, windev
 from .io_files import read_table, write_dbf, write_excel
 from .matcher import (CODE_SEUL, CONFIRME, CONFLIT, HORS_WILAYA, INCONNU, MEME_WILAYA, ADRESSE_SEULE, Matcher,
                       apply_hints, frequent_unknown_terms, hint_value, learn_hints, learn_terms)
@@ -819,11 +819,8 @@ def _new_values(r, by_code, fix_code):
     }
 
 
-@app.post("/api/jobs/{job_id}/export")
-def export(job_id: int, payload: dict = Body(default={})):
-    job = _job(job_id)
-    if not job["analyzed"]:
-        raise HTTPException(400, "Lancez d'abord l'analyse.")
+def run_export(job_id, prog, payload):
+    job = get_job(job_id)
     fmt = payload.get("formats") or (["dbf", "xlsx"] if job["ext"] == ".dbf" else ["xlsx"])
     fix_code = bool(payload.get("fix_code"))
     ref = load_reference()
@@ -832,6 +829,7 @@ def export(job_id: int, payload: dict = Body(default={})):
     shutil.rmtree(outdir, ignore_errors=True)
     outdir.mkdir(parents=True)
 
+    prog["message"] = "lecture des décisions"
     with connect() as con:
         all_rows = [row_to_dict(r) for r in con.execute("SELECT * FROM rows WHERE job_id=? ORDER BY idx", (job_id,))]
 
@@ -858,29 +856,39 @@ def export(job_id: int, payload: dict = Body(default={})):
     new_names = [n for n, _ in NEW_FIELDS]
     xl_cols = orig_cols + [c for c in new_names if c not in orig_cols] + ["_ADRESSE_LUE", "_SUGG_IA", "_SUGG_GEO"]
     text_cols = set(new_names) | ({code_col} if code_col else set())
+    nonempty = [g for g, v in groups.items() if v]
+    n_dbf = len(nonempty) if ("dbf" in fmt and job["fields"]) else 0
+    n_xl = len(nonempty) if "xlsx" in fmt else 0
+    # progress counted in rows written, over every file
+    prog["total"] = (n_dbf + n_xl) and sum(len(groups[g]) for g in nonempty) * ((1 if n_dbf else 0) + (1 if n_xl else 0))
+    prog["total"] = max(1, prog["total"]) + 3
+    prog["done"] = 0
 
-    if "dbf" in fmt and job["fields"]:
+    if n_dbf:
         fields = list(job["fields"])
         existing = {f["name"].upper() for f in fields}
         for n, L in NEW_FIELDS:
             if n not in existing:
                 fields.append({"name": n, "type": "N" if n == "CONFIANCE" else "C", "length": L, "decimal": 0})
-        for g, rs in groups.items():
-            if not rs:
-                continue
+        for g in nonempty:
+            prog["message"] = f"{base}_{g}.dbf"
             p = outdir / f"{base}_{g}.dbf"
-            write_dbf(p, fields, rs, encoding=job["encoding"], language_driver=job.get("language_driver") or 0)
+            write_dbf(p, fields, groups[g], encoding=job["encoding"], language_driver=job.get("language_driver") or 0)
             files.append(p.name)
+            prog["done"] += len(groups[g])
 
-    if "xlsx" in fmt:
-        for g, rs in groups.items():
-            if not rs:
-                continue
+    if n_xl:
+        for g in nonempty:
+            prog["message"] = f"{base}_{g}.xlsx"
+            start = prog["done"]
             p = outdir / f"{base}_{g}.xlsx"
-            write_excel(p, [(g, xl_cols, rs, text_cols)])
+            write_excel(p, [(g, xl_cols, groups[g], text_cols)],
+                        progress=lambda k, start=start: prog.__setitem__("done", start + k))
             files.append(p.name)
+            prog["done"] = start + len(groups[g])
 
     # corrections to report back to the source database: every decided record whose code changes
+    prog["message"] = "fichier des corrections"
     id_col = job.get("id_col") or ""
     corr = []
     for r in all_rows:
@@ -893,14 +901,24 @@ def export(job_id: int, payload: dict = Body(default={})):
             "COMMUNE": cc.get("name_fr", ""), "WILAYA": r["final_wilaya"], "ADRESSE": r["address"],
             "STATUT": r["status"], "DECIDE_PAR": r["decided_by"], "INDICE": r.get("hint_info") or "",
         })
+    windev_info = None
     if corr:
         corr.sort(key=lambda x: (x["CODE_SAISI"], x["CODE_CORRIGE"], x["LIGNE"]))
         cp = outdir / f"{base}_CORRECTIONS.xlsx"
         cols = list(corr[0].keys())
         write_excel(cp, [("Corrections", cols, corr, {"IDENTIFIANT", "CODE_SAISI", "CODE_CORRIGE", "NOUVEAU_CODE"})])
         files.append(cp.name)
+        # package for the WinDev application the data came from
+        wd_opts = payload.get("windev") or {}
+        if wd_opts.get("enabled", True):
+            wfiles, windev_info = windev.build(
+                job, [{"key": x["IDENTIFIANT"], "old": x["CODE_SAISI"], "code": x["CODE_CORRIGE"],
+                       "wilaya": x["WILAYA"]} for x in corr], ref, wd_opts, outdir, base)
+            files += wfiles
+    prog["done"] += 1
 
-    # summary workbook
+    # summary workbook (counts only: the records are in the files above)
+    prog["message"] = "rapport"
     summ = job_summary(job)
     sum_rows = []
     for g in ("AFLOU", "LAGHOUAT", "A_VERIFIER", "AUTRE"):
@@ -911,17 +929,30 @@ def export(job_id: int, payload: dict = Body(default={})):
         cc = by_code.get(c["code"], {})
         sum_rows.append({"Rubrique": f'Commune {c["code"]} {cc.get("name_fr", "")} ({cc.get("wilaya", "")})',
                          "Nombre": c["n"]})
+    sum_rows.append({"Rubrique": "Codes à corriger dans l'application", "Nombre": len(corr)})
     rp = outdir / f"{base}_RAPPORT.xlsx"
-    write_excel(rp, [("Résumé", ["Rubrique", "Nombre"], sum_rows, set())] +
-                [(g, xl_cols, groups[g], text_cols) for g in ("AFLOU", "LAGHOUAT", "A_VERIFIER", "AUTRE") if groups[g]])
+    write_excel(rp, [("Résumé", ["Rubrique", "Nombre"], sum_rows, set())])
     files.append(rp.name)
+    prog["done"] += 1
 
+    prog["message"] = "archive zip"
     zp = outdir / f"{base}_TOUT.zip"
     with zipfile.ZipFile(zp, "w", zipfile.ZIP_DEFLATED) as z:
         for f in files:
             z.write(outdir / f, f)
     files.append(zp.name)
-    return {"files": files, "counts": {g: len(v) for g, v in groups.items()}, "corrections": len(corr)}
+    prog["done"] = prog["total"]
+    prog["message"] = ""
+    prog["result"] = {"files": files, "counts": {g: len(v) for g, v in groups.items()}, "corrections": len(corr),
+                      "windev": windev_info}
+
+
+@app.post("/api/jobs/{job_id}/export")
+def export(job_id: int, payload: dict = Body(default={})):
+    job = _job(job_id)
+    if not job["analyzed"]:
+        raise HTTPException(400, "Lancez d'abord l'analyse.")
+    return start_task(job_id, "export", run_export, payload)
 
 
 @app.get("/api/download/{job_id}/{name}")

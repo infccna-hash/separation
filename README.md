@@ -111,6 +111,24 @@ went from 157 to 9 rows and wrong-wilaya errors from 6 to 2; real gains depend o
 - Export adds `*_CORRECTIONS.xlsx`: every record whose code must change in the source database
   (ID, typed code, corrected code, new 59xx code, commune, reason).
 
+## Sending the corrections back to the WinDev application
+
+The database was exported from a WinDev application, so the export also produces, in *Export → Renvoyer les
+corrections vers l'application WinDev*:
+
+| File | Use |
+|---|---|
+| `*_WINDEV_corrections.csv` | `CLE;ANCIEN_CODE;NOUVEAU_CODE;CODE_COMMUNE_59;WILAYA;CODE_WILAYA` — one line per record to fix |
+| `*_WINDEV_corrections.sql` | one `UPDATE` per record, for the HFSQL Control Center or WDSQL |
+| `*_WINDEV_procedure.txt` | WLanguage procedure applying the CSV (`HLitRecherchePremier` … `hIdentique`, `HModifie`) in a transaction, with a log |
+
+Settings: data file (table) name, key item (unique identifier, default the ID column), commune code item (default
+the code column), optional wilaya item, and the value to write: the corrected code (03xx) or the new code (59xx for
+Aflou). Every update is guarded by the code as exported: running it twice changes nothing, and a record changed
+in the application since the export is left alone and logged. Records whose key is empty or duplicated are left
+out and counted. **Back up the database and test on a copy first**; the procedure is a template for the WinDev
+developer to check against the application's analysis.
+
 ## How a record is decided
 
 | Status | Meaning | Goes to |
