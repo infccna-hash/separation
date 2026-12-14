@@ -398,7 +398,7 @@ const loadMap = safe(async () => {
   (d.points || []).forEach((p) =>
     L.circleMarker([p.lat, p.lng], { radius: 4, color: p.needs_review ? "#b42318" : color(p.final_wilaya), weight: 1, fillOpacity: 0.8 })
       .bindPopup(`<b>#${p.idx + 1}</b><br>${esc(p.address)}<br>Maps : ${esc(cname(p.geo_code))}<br>Décision : ${esc(cname(p.final_code))}`).addTo(S.layer));
-  if (!(communes || []).some((c) => c.lat)) toast("Ajoutez une clé Google Maps puis « Localiser les centres » dans Référentiel.");
+  if (!(communes || []).some((c) => c.lat)) toast("Allez dans Référentiel puis « Localiser les centres » pour placer les communes sur la carte.");
 });
 
 /* ---------------------------------------------------------------- export */

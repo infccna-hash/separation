@@ -744,7 +744,7 @@ def reference_reset():
 def reference_centroids():
     s = load_settings()
     ref = load_reference()
-    n = geo_google.ensure_centroids(ref, s.get("google_api_key"), force=True)
+    n = geo_google.ensure_centroids(ref, s.get("google_api_key"), force=True, provider=_geo_provider(s))
     save_reference(ref)
     return {"updated": n}
 
