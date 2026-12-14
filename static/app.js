@@ -1,0 +1,475 @@
+/* Séparation Laghouat / Aflou — interface */
+const $ = (s, el = document) => el.querySelector(s);
+const $$ = (s, el = document) => [...el.querySelectorAll(s)];
+const esc = (v) => String(v ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+
+const S = { job: null, ref: null, communes: {}, view: "review", page: 1, size: 50, selected: new Set(), polling: null, map: null };
+const STATUS_LABEL = { CONFIRME: "Confirmé", CODE_SEUL: "Code seul", MEME_WILAYA: "Même wilaya", ADRESSE_SEULE: "Adresse seule", CONFLIT: "Conflit", INCONNU: "Inconnu", HORS_WILAYA: "Hors wilaya" };
+const WIL_LABEL = { AFLOU: "Aflou", LAGHOUAT: "Laghouat", A_VERIFIER: "À vérifier", AUTRE: "Hors wilaya" };
+
+async function api(path, opts = {}) {
+  const o = { ...opts };
+  if (o.json !== undefined) { o.body = JSON.stringify(o.json); o.headers = { "Content-Type": "application/json" }; delete o.json; }
+  const r = await fetch(path, o);
+  let d = null;
+  try { d = await r.json(); } catch { /* non-json */ }
+  if (!r.ok) throw new Error((d && d.detail) || `Erreur ${r.status}`);
+  return d;
+}
+function toast(msg, err = false) {
+  const t = $("#toast"); t.textContent = msg; t.className = "show" + (err ? " err" : "");
+  clearTimeout(t._h); t._h = setTimeout(() => (t.className = ""), err ? 6000 : 2800);
+}
+const safe = (fn) => async (...a) => { try { await fn(...a); } catch (e) { toast(e.message, true); } };
+const fmt = (n) => (n ?? 0).toLocaleString("fr-FR");
+const cname = (code) => (S.communes[code] ? `${code} ${S.communes[code].name_fr}` : code || "—");
+
+/* ---------------------------------------------------------------- tabs */
+function showTab(name) {
+  $$(".tabs button").forEach((b) => b.classList.toggle("on", b.dataset.tab === name));
+  $$(".tab").forEach((t) => t.classList.toggle("on", t.id === "tab-" + name));
+  if (name === "resultats") loadSummary();
+  if (name === "verif") loadRows();
+  if (name === "motscles") { loadKeywords(); if (S.job?.analyzed) learn(); }
+  if (name === "carte") loadMap();
+  if (name === "referentiel") renderRef();
+  if (name === "parametres") loadSettings();
+  location.hash = name;
+}
+$$(".tabs button").forEach((b) => b.addEventListener("click", () => showTab(b.dataset.tab)));
+$$("[data-goto]").forEach((b) => b.addEventListener("click", () => showTab(b.dataset.goto)));
+
+/* ---------------------------------------------------------------- reference */
+async function loadRef() {
+  S.ref = await api("/api/reference");
+  S.communes = Object.fromEntries(S.ref.communes.map((c) => [c.code, c]));
+  const opts = (withSpecial) =>
+    `<option value="">— commune —</option>` +
+    ["AFLOU", "LAGHOUAT"].map((w) => `<optgroup label="Wilaya ${WIL_LABEL[w]}">` +
+      S.ref.communes.filter((c) => c.wilaya === w).map((c) => `<option value="${c.code}">${c.code} ${esc(c.name_fr)}</option>`).join("") + "</optgroup>").join("") +
+    (withSpecial ? `<option value="AUTRE">Hors wilaya</option><option value="RESET">↺ Annuler ma décision</option>` : "");
+  S.communeOptions = opts(true);
+  $("#bulkCode").innerHTML = opts(true);
+  $("#kCode").innerHTML = opts(false);
+  $("#fCommune").innerHTML = `<option value="">Toutes communes</option>` + S.ref.communes.map((c) => `<option value="${c.code}">${c.code} ${esc(c.name_fr)}</option>`).join("");
+  $("#fStatus").innerHTML = `<option value="">Tous statuts</option>` + Object.entries(STATUS_LABEL).map(([k, v]) => `<option value="${k}">${v}</option>`).join("");
+}
+
+/* ---------------------------------------------------------------- jobs */
+async function loadJobs() {
+  const jobs = await api("/api/jobs");
+  $("#noJobs").classList.toggle("hidden", jobs.length > 0);
+  $("#jobsTable tbody").innerHTML = jobs.map((j) => `
+    <tr><td><b>${esc(j.filename)}</b><div class="who">${fmt(j.row_count)} lignes · ${esc(j.created)}</div></td>
+    <td>${j.analyzed ? '<span class="b AFLOU">analysé</span>' : '<span class="b st">à analyser</span>'}</td>
+    <td style="text-align:right"><button data-open="${j.id}">Ouvrir</button> <button class="ghost danger" data-del="${j.id}" title="Supprimer">✕</button></td></tr>`).join("");
+  $$("[data-open]").forEach((b) => b.addEventListener("click", safe(() => openJob(+b.dataset.open, true))));
+  $$("[data-del]").forEach((b) => b.addEventListener("click", safe(async () => {
+    if (!confirm("Supprimer ce fichier et toutes ses décisions de l'application ? (le fichier d'origine sur votre disque n'est pas touché)")) return;
+    await api(`/api/jobs/${b.dataset.del}`, { method: "DELETE" });
+    if (S.job?.id === +b.dataset.del) { S.job = null; localStorage.removeItem("job"); setCurrent(); $("#mappingCard").classList.add("hidden"); }
+    loadJobs();
+  })));
+}
+
+function setCurrent() {
+  $("#currentJob").innerHTML = S.job ? `Fichier ouvert : <b>${esc(S.job.filename)}</b><br>${fmt(S.job.row_count)} lignes · encodage ${esc(S.job.encoding)}` : "Aucun fichier ouvert";
+}
+
+async function openJob(id, jump) {
+  const d = await api(`/api/jobs/${id}`);
+  S.job = d.job;
+  try { localStorage.setItem("job", id); } catch {}
+  setCurrent();
+  renderMapping(null);
+  if (d.task && d.task.state === "running") pollTask();
+  if (jump) showTab(S.job.analyzed ? "resultats" : "fichier");
+  if (S.job.analyzed) loadSummary();
+}
+
+/* upload */
+const drop = $("#drop");
+["dragover", "dragenter"].forEach((e) => drop.addEventListener(e, (ev) => { ev.preventDefault(); drop.classList.add("over"); }));
+["dragleave", "drop"].forEach((e) => drop.addEventListener(e, () => drop.classList.remove("over")));
+drop.addEventListener("drop", (ev) => { ev.preventDefault(); if (ev.dataTransfer.files[0]) upload(ev.dataTransfer.files[0]); });
+$("#fileInput").addEventListener("change", (e) => e.target.files[0] && upload(e.target.files[0]));
+
+const upload = safe(async (file) => {
+  toast("Lecture du fichier…");
+  const fd = new FormData();
+  fd.append("file", file);
+  fd.append("encoding", $("#encUpload").value);
+  const d = await api("/api/upload", { method: "POST", body: fd });
+  S.job = d.job;
+  try { localStorage.setItem("job", d.job.id); } catch {}
+  setCurrent();
+  renderMapping(d.preview);
+  loadJobs();
+  toast(`${fmt(d.job.row_count)} lignes lues`);
+});
+
+let lastPreview = null;
+async function renderMapping(preview) {
+  const j = S.job;
+  if (!j) return;
+  if (!preview) {
+    // fetch a few rows from the file for preview
+    const r = await api(`/api/jobs/${j.id}/preview`);
+    S.job = r.job;
+    preview = r.preview;
+  }
+  lastPreview = preview;
+  const jj = S.job;
+  $("#mappingCard").classList.remove("hidden");
+  const colOpts = (sel) => `<option value="">(aucune)</option>` + jj.columns.map((c) => `<option ${c === sel ? "selected" : ""}>${esc(c)}</option>`).join("");
+  $("#mapCode").innerHTML = colOpts(jj.code_col);
+  $("#mapId").innerHTML = colOpts(jj.id_col);
+  $("#mapAddr").innerHTML = jj.columns.map((c) => `<label><input type="checkbox" value="${esc(c)}" ${jj.addr_cols.includes(c) ? "checked" : ""}> ${esc(c)}</label>`).join("");
+  $("#mapEnc").value = jj.encoding;
+  $("#mapEnc").closest("label").classList.toggle("hidden", !(jj.ext === ".dbf" || jj.ext === ".csv"));
+  $("#sheetWrap").classList.toggle("hidden", !(jj.sheets && jj.sheets.length > 1));
+  $("#mapSheet").innerHTML = (jj.sheets || []).map((s) => `<option ${s === jj.sheet ? "selected" : ""}>${esc(s)}</option>`).join("");
+  $("#rowCount").textContent = `${fmt(jj.row_count)} lignes`;
+  renderPreview();
+}
+function renderPreview() {
+  const jj = S.job, p = lastPreview || [];
+  const code = $("#mapCode").value, id = $("#mapId").value;
+  const addr = $$("#mapAddr input:checked").map((i) => i.value);
+  const cls = (c) => (c === code ? "sel-code" : addr.includes(c) ? "sel-addr" : c === id ? "sel-id" : "");
+  $("#previewTable").innerHTML = `<thead><tr>${jj.columns.map((c) => `<th class="${cls(c)}">${esc(c)}</th>`).join("")}</tr></thead>
+    <tbody>${p.map((r) => `<tr>${jj.columns.map((c) => `<td dir="auto">${esc(r[c])}</td>`).join("")}</tr>`).join("")}</tbody>`;
+}
+["#mapCode", "#mapId"].forEach((s) => $(s).addEventListener("change", renderPreview));
+$("#mapAddr").addEventListener("change", renderPreview);
+const reloadWith = safe(async (body) => {
+  const r = await api(`/api/jobs/${S.job.id}/reload`, { method: "POST", json: body });
+  S.job = r.job; setCurrent(); renderMapping(r.preview);
+});
+$("#mapEnc").addEventListener("change", () => reloadWith({ encoding: $("#mapEnc").value }));
+$("#mapSheet").addEventListener("change", () => reloadWith({ sheet: $("#mapSheet").value }));
+
+$("#btnAnalyze").addEventListener("click", safe(async () => {
+  const body = { code_col: $("#mapCode").value, id_col: $("#mapId").value, addr_cols: $$("#mapAddr input:checked").map((i) => i.value) };
+  await api(`/api/jobs/${S.job.id}/analyze`, { method: "POST", json: body });
+  Object.assign(S.job, body);
+  pollTask(() => { S.job.analyzed = 1; showTab("resultats"); loadJobs(); });
+}));
+
+/* ---------------------------------------------------------------- background tasks */
+const KIND = { analyse: "Analyse", ia: "DeepSeek", geo: "Google Maps" };
+function pollTask(onDone) {
+  clearInterval(S.polling);
+  const bar = $("#taskBar");
+  const tick = async () => {
+    if (!S.job) return;
+    let t;
+    try { t = await api(`/api/jobs/${S.job.id}/task`); } catch { return; }
+    if (t.state === "running") {
+      bar.classList.remove("hidden");
+      $("#taskKind").textContent = KIND[t.kind] || t.kind;
+      $("#taskMsg").textContent = t.message || "en cours…";
+      $("#taskProg").style.width = (t.total ? (100 * t.done) / t.total : 5) + "%";
+      $("#taskCount").textContent = t.total ? `${fmt(t.done)} / ${fmt(t.total)}` : "";
+      return;
+    }
+    clearInterval(S.polling);
+    bar.classList.add("hidden");
+    if (t.state === "error") toast(`${KIND[t.kind] || ""} : ${t.message}`, true);
+    else if (t.state === "done") {
+      toast(`${KIND[t.kind] || "Tâche"} terminée`);
+      S.job.analyzed = 1;
+      if (onDone) onDone();
+      refreshCurrent();
+    }
+  };
+  S.polling = setInterval(tick, 700);
+  tick();
+}
+function refreshCurrent() {
+  const on = $(".tab.on")?.id?.replace("tab-", "");
+  if (on === "resultats") loadSummary();
+  else if (on === "verif") { loadRows(); loadSummary(true); }
+  else loadSummary(true);
+}
+
+/* ---------------------------------------------------------------- summary */
+async function loadSummary(quiet) {
+  if (!S.job) return;
+  const d = await api(`/api/jobs/${S.job.id}`);
+  const s = d.summary;
+  if (!s) { if (!quiet) $("#kpis").innerHTML = `<div class="card">Lancez d'abord l'analyse (onglet 1).</div>`; return; }
+  const w = s.wilaya;
+  $("#pillReview").textContent = w.A_VERIFIER ? fmt(w.A_VERIFIER) : "";
+  if (quiet && $(".tab.on").id !== "tab-resultats") return;
+  const total = Object.values(w).reduce((a, b) => a + b, 0);
+  $("#kpis").innerHTML = ["AFLOU", "LAGHOUAT", "A_VERIFIER", "AUTRE"].map((k) =>
+    `<div class="kpi ${k}"><div class="n">${fmt(w[k] || 0)}</div><div class="l">${k === "AFLOU" ? "Wilaya d'Aflou" : k === "LAGHOUAT" ? "Wilaya de Laghouat" : WIL_LABEL[k]} · ${total ? ((100 * (w[k] || 0)) / total).toFixed(1) : 0} %</div></div>`).join("");
+  const st = s.status, max = Math.max(1, ...Object.values(st));
+  $("#statusBars").innerHTML = `<div class="bars">` + Object.keys(STATUS_LABEL).filter((k) => st[k]).map((k) =>
+    `<div class="bar"><span>${STATUS_LABEL[k]}</span><div class="track"><div class="fill ${["CONFLIT", "INCONNU"].includes(k) ? "rev" : ""}" style="width:${(100 * st[k]) / max}%"></div></div><span class="num">${fmt(st[k])}</span></div>`).join("") +
+    `</div><p class="muted small">Décidé par : ${Object.entries(s.decided_by).map(([k, v]) => `${k === "AUTO" ? "moteur" : k === "MANUEL" ? "vous" : k} ${fmt(v)}`).join(" · ")}${s.ai_pending ? ` · ${fmt(s.ai_pending)} suggestions IA en attente` : ""}${s.geo_pending ? ` · ${fmt(s.geo_pending)} suggestions Maps en attente` : ""}</p>`;
+  const cm = Math.max(1, ...s.communes.map((c) => c.n));
+  const sorted = [...s.communes].sort((a, b) => (S.communes[a.code]?.wilaya || "").localeCompare(S.communes[b.code]?.wilaya || "") || a.code.localeCompare(b.code));
+  $("#communeBars").innerHTML = sorted.map((c) => {
+    const cc = S.communes[c.code] || {};
+    return `<div class="bars"><div class="bar"><span title="${esc(cc.name_ar || "")}">${c.code} ${esc(cc.name_fr || "")}</span><div class="track"><div class="fill ${cc.wilaya}" style="width:${(100 * c.n) / cm}%"></div></div><span class="num">${fmt(c.n)}</span></div></div>`;
+  }).join("");
+}
+$("#btnAI").addEventListener("click", safe(async () => {
+  await api(`/api/jobs/${S.job.id}/ai`, { method: "POST", json: { scope: "review" } });
+  pollTask();
+}));
+$("#btnGeo").addEventListener("click", safe(async () => {
+  await api(`/api/jobs/${S.job.id}/geo`, { method: "POST", json: {} });
+  pollTask();
+}));
+$("#btnReanalyze").addEventListener("click", safe(async () => {
+  await api(`/api/jobs/${S.job.id}/analyze`, { method: "POST", json: {} });
+  pollTask();
+}));
+
+/* ---------------------------------------------------------------- review table */
+$$("#viewSeg button").forEach((b) => b.addEventListener("click", () => {
+  $$("#viewSeg button").forEach((x) => x.classList.toggle("on", x === b));
+  S.view = b.dataset.v; S.page = 1; loadRows();
+}));
+["#fStatus", "#fCommune"].forEach((s) => $(s).addEventListener("change", () => { S.page = 1; loadRows(); }));
+let searchT;
+$("#fSearch").addEventListener("input", () => { clearTimeout(searchT); searchT = setTimeout(() => { S.page = 1; loadRows(); }, 300); });
+$("#prev").addEventListener("click", () => { if (S.page > 1) { S.page--; loadRows(); } });
+$("#next").addEventListener("click", () => { S.page++; loadRows(); });
+
+const loadRows = safe(async () => {
+  if (!S.job?.analyzed) { $("#rowsTable").innerHTML = `<tr><td class="muted">Lancez d'abord l'analyse.</td></tr>`; return; }
+  const q = new URLSearchParams({ view: S.view, status: $("#fStatus").value, commune: $("#fCommune").value, q: $("#fSearch").value, page: S.page, size: S.size });
+  const d = await api(`/api/jobs/${S.job.id}/rows?${q}`);
+  const pages = Math.max(1, Math.ceil(d.total / d.size));
+  if (S.page > pages) { S.page = pages; return loadRows(); }
+  $("#pageInfo").textContent = `${fmt(d.total)} lignes · page ${S.page} / ${pages}`;
+  S.selected.clear(); updateSel();
+  const idCol = S.job.id_col;
+  $("#rowsTable").innerHTML = `<thead><tr>
+      <th><input type="checkbox" id="selAll"></th><th>#</th>${idCol ? `<th>${esc(idCol)}</th>` : ""}
+      <th>Code saisi</th><th>Adresse</th><th>Statut</th><th>Trouvé dans l'adresse</th><th>Suggestions</th><th>Décision</th></tr></thead>
+    <tbody>${d.items.map(rowHtml).join("") || `<tr><td colspan="9" class="muted">Rien à afficher.</td></tr>`}</tbody>`;
+  $("#selAll").addEventListener("change", (e) => { $$(".rsel").forEach((c) => { c.checked = e.target.checked; c.checked ? S.selected.add(+c.value) : S.selected.delete(+c.value); }); updateSel(); });
+  $$(".rsel").forEach((c) => c.addEventListener("change", () => { c.checked ? S.selected.add(+c.value) : S.selected.delete(+c.value); updateSel(); }));
+  $$("select.dec").forEach((s) => s.addEventListener("change", () => decide([+s.dataset.idx], s.value)));
+  $$("button[data-acc]").forEach((b) => b.addEventListener("click", () => decide([+b.dataset.idx], b.dataset.acc)));
+});
+
+function rowHtml(r) {
+  const idCol = S.job.id_col;
+  const decided = !r.needs_review;
+  const cand = (r.det_candidates || []).map(([c, s]) =>
+    `<button class="chip" data-acc="${c}" data-idx="${r.idx}" title="Affecter ${esc(cname(c))}">${esc(cname(c))} <span class="sc">${s}</span></button>`).join("") ||
+    `<span class="muted small">rien</span>`;
+  let sugg = "";
+  if (r.det_keyword) sugg += `<div class="who">mot-clé « ${esc(r.det_keyword)} »</div>`;
+  if (r.ai_code) sugg += `<button class="chip ai" data-acc="${r.ai_code}" data-idx="${r.idx}" title="${esc(r.ai_reason)}">IA : ${esc(cname(r.ai_code))} <span class="sc">${r.ai_conf}%</span></button>`;
+  else if (r.ai_conf === 0) sugg += `<span class="chip ai" title="${esc(r.ai_reason)}">IA : incertain</span>`;
+  if (r.geo_code) sugg += `<button class="chip geo" data-acc="${r.geo_code}" data-idx="${r.idx}" title="${esc(r.geo_label)}">Maps : ${esc(cname(r.geo_code))}</button>`;
+  else if (r.geo_label) sugg += `<span class="chip geo" title="${esc(r.geo_label)}">Maps : ${r.geo_label === "introuvable" ? "introuvable" : "hors zone"}</span>`;
+  const gm = `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(r.address + ", Algérie")}`;
+  const val = decided ? (r.final_wilaya === "AUTRE" ? "AUTRE" : r.final_code) : "";
+  const opts = S.communeOptions.replace(`value="${val}"`, `value="${val}" selected`);
+  return `<tr class="${decided ? "done" : ""}">
+    <td><input type="checkbox" class="rsel" value="${r.idx}"></td>
+    <td class="mono">${r.idx + 1}</td>
+    ${idCol ? `<td class="mono">${esc(r.data[idCol])}</td>` : ""}
+    <td class="mono">${esc(r.code_raw) || '<span class="muted">vide</span>'}</td>
+    <td class="addr" dir="auto">${esc(r.address) || '<span class="muted">vide</span>'} <a class="maplink" href="${gm}" target="_blank" rel="noopener" title="Voir sur Google Maps">↗</a></td>
+    <td><span class="b st">${STATUS_LABEL[r.status] || r.status}</span></td>
+    <td>${cand}</td>
+    <td>${sugg || '<span class="muted small">—</span>'}</td>
+    <td><select class="dec" data-idx="${r.idx}">${opts}</select>
+      <div class="who">${decided ? `<span class="b ${r.final_wilaya}">${WIL_LABEL[r.final_wilaya] || ""}</span> ${r.decided_by === "AUTO" ? "moteur" : r.decided_by === "MANUEL" ? "vous" : r.decided_by}` : '<span class="b rev">à vérifier</span>'}</div></td>
+  </tr>`;
+}
+function updateSel() { $("#selCount").textContent = `${S.selected.size} sélectionné${S.selected.size > 1 ? "s" : ""}`; }
+
+const decide = safe(async (idxs, code) => {
+  if (!code || !idxs.length) return;
+  await api(`/api/jobs/${S.job.id}/decide`, { method: "POST", json: { idxs, code } });
+  toast(code === "RESET" ? "Décision annulée" : `${idxs.length} ligne${idxs.length > 1 ? "s" : ""} → ${code === "AUTRE" ? "hors wilaya" : cname(code)}`);
+  loadRows(); loadSummary(true);
+});
+$("#btnBulk").addEventListener("click", () => {
+  if (!S.selected.size) return toast("Cochez d'abord des lignes", true);
+  if (!$("#bulkCode").value) return toast("Choisissez une commune", true);
+  decide([...S.selected], $("#bulkCode").value);
+});
+const accept = (source, extra = {}) => safe(async () => {
+  const d = await api(`/api/jobs/${S.job.id}/accept`, { method: "POST", json: { source, ...extra } });
+  toast(`${fmt(d.updated)} lignes validées`);
+  loadRows(); loadSummary(true);
+});
+$("#btnAcceptAI").addEventListener("click", (e) => { if (e.target.tagName !== "INPUT") accept("ai", { min_conf: +$("#aiMin").value })(); });
+$("#btnAcceptGeo").addEventListener("click", () => accept("geo")());
+$("#btnAcceptAddr").addEventListener("click", () => {
+  if (confirm("Pour toutes les lignes à vérifier où une commune a été trouvée avec un score ≥ 85 dans l'adresse, retenir cette commune ?")) accept("address", { min_conf: 85 })();
+});
+
+/* ---------------------------------------------------------------- keywords & learning */
+let testT;
+["#tCode", "#tAddr"].forEach((s) => $(s).addEventListener("input", () => {
+  clearTimeout(testT);
+  testT = setTimeout(safe(async () => {
+    if (!$("#tAddr").value.trim() && !$("#tCode").value.trim()) { $("#tResult").textContent = "Le résultat s'affiche pendant la saisie."; return; }
+    const r = await api("/api/test-address", { method: "POST", json: { code: $("#tCode").value, address: $("#tAddr").value } });
+    $("#tResult").classList.remove("muted");
+    $("#tResult").innerHTML = `<div><span class="b st">${STATUS_LABEL[r.status]}</span> ${r.final_wilaya ? `<span class="b ${r.final_wilaya}">${WIL_LABEL[r.final_wilaya] || r.final_wilaya}</span>` : '<span class="b rev">à vérifier</span>'} <b>${esc(cname(r.final_code))}</b> · confiance ${r.confidence}</div>
+      <div class="who" style="margin-top:6px">Code lu : ${esc(r.code_norm || r.code_kind)} · adresse : ${r.det_candidates.map(([c, s]) => esc(cname(c)) + " (" + s + ")").join(", ") || "rien"} · méthode ${esc(r.det_method)}${r.det_keyword ? ` (« ${esc(r.det_keyword)} »)` : ""}</div>`;
+  }), 250);
+}));
+
+const loadKeywords = safe(async () => {
+  const k = await api("/api/keywords");
+  $("#kwTable").innerHTML = k.length ? `<thead><tr><th>Mot-clé</th><th>Commune</th><th></th></tr></thead><tbody>` + k.map((x) =>
+    `<tr><td dir="auto">${esc(x.keyword)}</td><td>${esc(cname(x.code))} <span class="b ${S.communes[x.code]?.wilaya}">${WIL_LABEL[S.communes[x.code]?.wilaya] || ""}</span></td><td style="text-align:right"><button class="ghost danger" data-kdel="${x.id}">✕</button></td></tr>`).join("") + "</tbody>"
+    : `<tbody><tr><td class="muted">Aucun mot-clé.</td></tr></tbody>`;
+  $$("[data-kdel]").forEach((b) => b.addEventListener("click", safe(async () => { await api(`/api/keywords/${b.dataset.kdel}`, { method: "DELETE" }); loadKeywords(); })));
+});
+$("#btnAddKw").addEventListener("click", safe(async () => {
+  const keyword = $("#kWord").value.trim(), code = $("#kCode").value;
+  if (!keyword || !code) return toast("Mot-clé et commune obligatoires", true);
+  await api("/api/keywords", { method: "POST", json: { keyword, code } });
+  $("#kWord").value = ""; loadKeywords();
+  toast("Ajouté. Relancez l'analyse pour l'appliquer.");
+}));
+
+const learn = safe(async () => {
+  if (!S.job?.analyzed) { $("#learnTable").innerHTML = `<tr><td class="muted">Analysez un fichier d'abord.</td></tr>`; return; }
+  const d = await api(`/api/jobs/${S.job.id}/learn?min_support=${$("#lSupport").value}&min_purity=${$("#lPurity").value / 100}`);
+  $("#learnTable").innerHTML = d.suggestions.length ? `<thead><tr><th></th><th>Terme</th><th>Commune</th><th title="Dossiers confirmés contenant ce terme">Vu</th><th>Pureté</th><th title="Cas à vérifier que ce terme résoudrait">Résout</th></tr></thead><tbody>` +
+    d.suggestions.map((s, i) => `<tr><td><input type="checkbox" class="lsel" data-i="${i}" ${s.would_fix > 0 && s.purity >= 0.95 ? "checked" : ""}></td>
+      <td dir="auto"><b>${esc(s.term)}</b></td><td>${esc(cname(s.code))}</td><td>${s.support}</td><td>${Math.round(s.purity * 100)} %</td><td>${s.would_fix || ""}</td></tr>`).join("") + "</tbody>"
+    : `<tbody><tr><td class="muted">Aucun terme assez fréquent.</td></tr></tbody>`;
+  S.learned = d.suggestions;
+  $("#unknownTerms").innerHTML = d.unknown.map((u) =>
+    `<span class="chip" dir="auto">${esc(u.term)} <span class="sc">${u.count}</span><select data-term="${esc(u.term)}"><option value="">→ commune</option>${S.ref.communes.map((c) => `<option value="${c.code}">${c.code} ${esc(c.name_fr)}</option>`).join("")}</select></span>`).join("") || '<span class="muted">Rien.</span>';
+  $$("#unknownTerms select").forEach((s) => s.addEventListener("change", safe(async () => {
+    if (!s.value) return;
+    await api("/api/keywords", { method: "POST", json: { keyword: s.dataset.term, code: s.value } });
+    toast(`« ${s.dataset.term} » → ${cname(s.value)}`); loadKeywords();
+  })));
+});
+$("#btnLearn").addEventListener("click", learn);
+$("#btnAddLearned").addEventListener("click", safe(async () => {
+  const items = $$(".lsel:checked").map((c) => S.learned[+c.dataset.i]).map((s) => ({ keyword: s.term, code: s.code, note: `appris (${s.support}, ${Math.round(s.purity * 100)}%)` }));
+  if (!items.length) return toast("Rien de coché", true);
+  await api("/api/keywords", { method: "POST", json: { items } });
+  await api(`/api/jobs/${S.job.id}/analyze`, { method: "POST", json: {} });
+  loadKeywords();
+  pollTask(() => learn());
+}));
+
+/* ---------------------------------------------------------------- map */
+const loadMap = safe(async () => {
+  if (!window.L) { $("#map").innerHTML = '<p class="muted" style="padding:20px">La carte nécessite une connexion Internet.</p>'; return; }
+  if (!S.map) {
+    S.map = L.map("map").setView([34.0, 2.4], 8);
+    L.tileLayer("https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png", { maxZoom: 18, attribution: "© OpenStreetMap" }).addTo(S.map);
+    S.layer = L.layerGroup().addTo(S.map);
+  }
+  setTimeout(() => S.map.invalidateSize(), 50);
+  S.layer.clearLayers();
+  const d = await api(S.job ? `/api/jobs/${S.job.id}/map` : "/api/reference");
+  const communes = d.communes || d.communes;
+  const color = (w) => (w === "AFLOU" ? "#0f766e" : w === "LAGHOUAT" ? "#b45309" : "#b42318");
+  (communes || []).filter((c) => c.lat).forEach((c) =>
+    L.circle([c.lat, c.lng], { radius: 6000, color: color(c.wilaya), weight: 1, fillOpacity: 0.08 }).bindTooltip(`${c.code} ${c.name_fr}`).addTo(S.layer));
+  (d.points || []).forEach((p) =>
+    L.circleMarker([p.lat, p.lng], { radius: 4, color: p.needs_review ? "#b42318" : color(p.final_wilaya), weight: 1, fillOpacity: 0.8 })
+      .bindPopup(`<b>#${p.idx + 1}</b><br>${esc(p.address)}<br>Maps : ${esc(cname(p.geo_code))}<br>Décision : ${esc(cname(p.final_code))}`).addTo(S.layer));
+  if (!(communes || []).some((c) => c.lat)) toast("Ajoutez une clé Google Maps puis « Localiser les centres » dans Référentiel.");
+});
+
+/* ---------------------------------------------------------------- export */
+$("#btnExport").addEventListener("click", safe(async () => {
+  if (!S.job?.analyzed) return toast("Analysez un fichier d'abord", true);
+  const formats = [$("#xDbf").checked && "dbf", $("#xXlsx").checked && "xlsx"].filter(Boolean);
+  const d = await api(`/api/jobs/${S.job.id}/export`, { method: "POST", json: { formats, fix_code: $("#xFix").checked } });
+  $("#exportResult").innerHTML = `<p>${Object.entries(d.counts).map(([k, v]) => `<span class="b ${k}">${WIL_LABEL[k]} ${fmt(v)}</span>`).join(" ")}</p>
+    ${d.counts.A_VERIFIER ? `<p class="muted small">${fmt(d.counts.A_VERIFIER)} lignes restent à vérifier : elles sont dans le fichier A_VERIFIER, pas dans les fichiers des wilayas.</p>` : ""}
+    <div class="files">${d.files.map((f) => `<a href="/api/download/${S.job.id}/${encodeURIComponent(f)}" download><span>${esc(f)}</span><span>Télécharger ↓</span></a>`).join("")}</div>`;
+}));
+
+/* ---------------------------------------------------------------- referential */
+function renderRef() {
+  if (!S.ref) return;
+  $("#wcAflou").value = S.ref.wilaya_codes?.AFLOU || "";
+  $("#wcLaghouat").value = S.ref.wilaya_codes?.LAGHOUAT || "";
+  $("#refTable").innerHTML = `<thead><tr><th>Code</th><th>Autres codes</th><th>Nom</th><th>الاسم</th><th>Wilaya</th><th>Nouveau code officiel</th><th>Orthographes rencontrées (séparées par ; )</th><th>Lat</th><th>Lng</th></tr></thead><tbody>` +
+    S.ref.communes.map((c, i) => `<tr data-i="${i}">
+      <td><input data-f="code" value="${esc(c.code)}" style="width:62px"></td>
+      <td><input data-f="alt_codes" value="${esc((c.alt_codes || []).join("; "))}" style="width:90px"></td>
+      <td><input data-f="name_fr" value="${esc(c.name_fr)}"></td>
+      <td><input data-f="name_ar" value="${esc(c.name_ar)}" dir="rtl"></td>
+      <td><select data-f="wilaya"><option ${c.wilaya === "AFLOU" ? "selected" : ""}>AFLOU</option><option ${c.wilaya === "LAGHOUAT" ? "selected" : ""}>LAGHOUAT</option></select></td>
+      <td><input data-f="new_code" value="${esc(c.new_code || "")}" style="width:80px"></td>
+      <td style="min-width:340px"><textarea data-f="variants" dir="auto">${esc((c.variants || []).join("; "))}</textarea></td>
+      <td><input data-f="lat" value="${c.lat ?? ""}" style="width:82px"></td>
+      <td><input data-f="lng" value="${c.lng ?? ""}" style="width:82px"></td></tr>`).join("") + "</tbody>";
+}
+$("#btnSaveRef").addEventListener("click", safe(async () => {
+  const communes = $$("#refTable tbody tr").map((tr) => {
+    const c = { ...S.ref.communes[+tr.dataset.i] };
+    $$("[data-f]", tr).forEach((el) => {
+      const f = el.dataset.f, v = el.value.trim();
+      if (f === "variants" || f === "alt_codes") c[f] = v.split(/[;\n]/).map((x) => x.trim()).filter(Boolean);
+      else if (f === "lat" || f === "lng") c[f] = v === "" ? null : parseFloat(v.replace(",", "."));
+      else c[f] = v;
+    });
+    return c;
+  });
+  await api("/api/reference", { method: "PUT", json: { communes, wilaya_codes: { AFLOU: $("#wcAflou").value.trim(), LAGHOUAT: $("#wcLaghouat").value.trim() } } });
+  await loadRef(); renderRef();
+  toast("Référentiel enregistré. Relancez l'analyse pour l'appliquer.");
+}));
+$("#btnResetRef").addEventListener("click", safe(async () => {
+  if (!confirm("Revenir au référentiel d'origine ? Vos orthographes et codes ajoutés seront perdus.")) return;
+  await api("/api/reference/reset", { method: "POST" }); await loadRef(); renderRef(); toast("Référentiel réinitialisé");
+}));
+$("#btnCentroids").addEventListener("click", safe(async () => {
+  toast("Localisation des communes…");
+  const d = await api("/api/reference/centroids", { method: "POST" });
+  await loadRef(); renderRef(); toast(`${d.updated} communes localisées`);
+}));
+
+/* ---------------------------------------------------------------- settings */
+const loadSettings = safe(async () => {
+  const s = await api("/api/settings");
+  $("#sDsKey").value = s.deepseek_api_key; $("#sDsModel").value = s.deepseek_model; $("#sDsUrl").value = s.deepseek_base_url;
+  $("#sDsBatch").value = s.ai_batch_size; $("#sDsAuto").value = s.ai_auto_accept;
+  $("#sGKey").value = s.google_api_key; $("#sGKm").value = s.geo_max_km; $("#sGAuto").checked = !!s.geo_auto_accept;
+});
+async function saveSettings() {
+  await api("/api/settings", { method: "PUT", json: {
+    deepseek_api_key: $("#sDsKey").value, deepseek_model: $("#sDsModel").value.trim(), deepseek_base_url: $("#sDsUrl").value.trim(),
+    ai_batch_size: +$("#sDsBatch").value, ai_auto_accept: +$("#sDsAuto").value,
+    google_api_key: $("#sGKey").value, geo_max_km: +$("#sGKm").value, geo_auto_accept: $("#sGAuto").checked } });
+}
+$("#btnSaveSettings").addEventListener("click", safe(async () => { await saveSettings(); await loadSettings(); $("#setSaved").textContent = "Enregistré ✓"; toast("Paramètres enregistrés"); }));
+const testConn = (which, out) => safe(async () => {
+  await saveSettings(); $(out).textContent = "Test…";
+  const r = await api("/api/settings/test", { method: "POST", json: { which } });
+  $(out).textContent = r.ok ? "Connexion OK ✓" : "Échec : " + (typeof r.detail === "string" ? r.detail : JSON.stringify(r.detail));
+  loadSettings();
+});
+$("#btnTestDs").addEventListener("click", testConn("deepseek", "#dsTest"));
+$("#btnTestG").addEventListener("click", testConn("google", "#gTest"));
+
+/* ---------------------------------------------------------------- boot */
+(async function boot() {
+  try {
+    await loadRef();
+    await loadJobs();
+    let id = null;
+    try { id = localStorage.getItem("job"); } catch {}
+    if (id) { try { await openJob(+id, false); } catch { localStorage.removeItem("job"); } }
+    const h = location.hash.replace("#", "");
+    if (h && $("#tab-" + h)) showTab(h);
+  } catch (e) { toast(e.message, true); }
+})();

@@ -1,0 +1,67 @@
+# Séparation Laghouat / Aflou
+
+Local web app that reads the agency database (DBF, Excel or CSV), finds the real commune of every record by
+cross-checking the **code commune** against the **address text**, and splits the file into **Wilaya d'Aflou**,
+**Wilaya de Laghouat**, **À vérifier** and **Hors wilaya** — with the same DBF structure and encoding as the original.
+
+Everything runs on your computer (`127.0.0.1`). The original file is never modified.
+
+## Start
+
+**Windows:** double-click `run.bat`. First launch creates a private Python environment and installs the
+packages (needs internet once, Python 3.10+ from python.org with "Add to PATH" ticked). The browser opens on
+http://127.0.0.1:8000.
+
+**Linux / macOS:** `./run.sh`
+
+To try it without real data: `python exemples/make_sample.py` creates `exemples/exemple_pensions.dbf`
+(3,000 fake, deliberately messy records in Arabic + French).
+
+## Workflow
+
+1. **Fichier** — drop the DBF/Excel. Columns are guessed (code commune, address, ID); check them, then *Lancer l'analyse*.
+2. **Résultats** — counts per new wilaya, per status, per commune.
+3. **Mots-clés & apprentissage** — the app learns neighbourhoods / douars / cités that your confirmed records
+   always place in the same commune (e.g. *Hai Rahmania → Aflou*). Tick, add, re-run. You can also type your own
+   keywords (Arabic or French) and test any address live.
+4. **DeepSeek** and **Google Maps** (optional, *Résultats* tab) — suggestions for the remaining hard cases.
+5. **Vérification** — accept a suggestion in one click, pick the commune, or bulk-assign.
+6. **Export** — `*_AFLOU.dbf/.xlsx`, `*_LAGHOUAT…`, `*_A_VERIFIER…`, `*_AUTRE…`, a report workbook and a zip.
+
+New columns added to every output: `NV_WILAYA, NV_CODE, NV_COMMUN, NV_CODOFF, STATUT, DECIDE_PAR, CONFIANCE`.
+Re-running the analysis keeps every manual / AI / Maps decision.
+
+## How a record is decided
+
+| Status | Meaning | Goes to |
+|---|---|---|
+| CONFIRME | code and address name the same commune | its wilaya |
+| CODE_SEUL | valid code, address names no commune | its wilaya |
+| MEME_WILAYA | code ≠ address but both in the same new wilaya | that wilaya |
+| ADRESSE_SEULE | no/invalid code, commune read from the address | its wilaya (review if unsure) |
+| CONFLIT | code and address point to different wilayas | À vérifier |
+| INCONNU | nothing usable | À vérifier |
+| HORS_WILAYA | code of another wilaya (e.g. 17xx) | Hors wilaya |
+
+The address reader handles French/Arabic, missing accents, `أ/ا`, `ة/ه`, glued words (`Ainsidiali`), typos
+(`Afflou`, `Sebguague`), abbreviations (`O. Mzi`, `Si`, `Hdj`), and knows that *Laghouat* / *Aflou* written after
+"wilaya", "daïra" or next to another commune is the wilaya, not the commune.
+
+## Settings
+
+- **Référentiel**: the 24 communes (law 26-06 of 4 April 2026: 12 go to Aflou). Add spellings, other codes your
+  system uses (e.g. a CNR internal code), and the new official codes once published.
+- **Paramètres**: DeepSeek key (model `deepseek-flash` by default) and Google Maps key (Geocoding API).
+  Only the row number, the typed code and the address text are sent — never names, pension numbers, NIN or amounts.
+  Keys are stored in `data/settings.json`.
+
+## Files
+
+```
+app/            backend (FastAPI): matcher.py = detection rules, main.py = API
+static/         interface
+data/           created at first run: database, uploads, exports, reference.json, settings.json
+exemples/       sample data generator
+```
+
+Back up `data/` to keep keywords, decisions and settings.

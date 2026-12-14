@@ -1,0 +1,128 @@
+"""SQLite storage for jobs, rows, keyword rules; JSON files for reference and settings."""
+import json
+import sqlite3
+import threading
+from pathlib import Path
+
+from .reference_default import default_reference
+
+BASE = Path(__file__).resolve().parent.parent
+DATA = BASE / "data"
+UPLOADS = DATA / "uploads"
+EXPORTS = DATA / "exports"
+for d in (DATA, UPLOADS, EXPORTS):
+    d.mkdir(parents=True, exist_ok=True)
+
+DB_PATH = DATA / "app.db"
+REF_PATH = DATA / "reference.json"
+SETTINGS_PATH = DATA / "settings.json"
+
+_lock = threading.RLock()
+
+DEFAULT_SETTINGS = {
+    "deepseek_api_key": "",
+    "deepseek_model": "deepseek-flash",
+    "deepseek_base_url": "https://api.deepseek.com",
+    "ai_batch_size": 40,
+    "ai_auto_accept": 90,
+    "google_api_key": "",
+    "geo_max_km": 45,
+    "geo_auto_accept": False,
+}
+
+ROW_COLS = [
+    "job_id", "idx", "data", "code_raw", "address",
+    "code_norm", "code_kind", "det_code", "det_method", "det_score", "det_candidates", "det_keyword",
+    "status", "final_code", "final_wilaya", "confidence", "needs_review", "decided_by",
+    "ai_code", "ai_conf", "ai_reason", "geo_lat", "geo_lng", "geo_code", "geo_label", "geo_dist", "note",
+]
+
+
+def connect():
+    con = sqlite3.connect(DB_PATH, check_same_thread=False, timeout=30)
+    con.row_factory = sqlite3.Row
+    con.execute("PRAGMA journal_mode=WAL")
+    return con
+
+
+def init_db():
+    with _lock, connect() as con:
+        con.executescript("""
+        CREATE TABLE IF NOT EXISTS jobs(
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            name TEXT, filename TEXT, path TEXT, ext TEXT, encoding TEXT, sheet TEXT,
+            language_driver INTEGER DEFAULT 0,
+            columns TEXT, fields TEXT, sheets TEXT,
+            code_col TEXT, addr_cols TEXT, id_col TEXT,
+            row_count INTEGER DEFAULT 0, analyzed INTEGER DEFAULT 0,
+            created TEXT DEFAULT CURRENT_TIMESTAMP
+        );
+        CREATE TABLE IF NOT EXISTS rows(
+            job_id INTEGER, idx INTEGER, data TEXT, code_raw TEXT, address TEXT,
+            code_norm TEXT, code_kind TEXT, det_code TEXT, det_method TEXT, det_score INTEGER,
+            det_candidates TEXT, det_keyword TEXT,
+            status TEXT, final_code TEXT, final_wilaya TEXT, confidence INTEGER,
+            needs_review INTEGER, decided_by TEXT,
+            ai_code TEXT, ai_conf INTEGER, ai_reason TEXT,
+            geo_lat REAL, geo_lng REAL, geo_code TEXT, geo_label TEXT, geo_dist REAL,
+            note TEXT,
+            PRIMARY KEY(job_id, idx)
+        );
+        CREATE INDEX IF NOT EXISTS rows_status ON rows(job_id, status);
+        CREATE TABLE IF NOT EXISTS keywords(
+            id INTEGER PRIMARY KEY AUTOINCREMENT, keyword TEXT UNIQUE, code TEXT, note TEXT,
+            created TEXT DEFAULT CURRENT_TIMESTAMP
+        );
+        CREATE TABLE IF NOT EXISTS geocache(query TEXT PRIMARY KEY, result TEXT);
+        """)
+
+
+# ------------------------------------------------------------ JSON files
+def load_reference():
+    if REF_PATH.exists():
+        return json.loads(REF_PATH.read_text(encoding="utf-8"))
+    ref = default_reference()
+    save_reference(ref)
+    return ref
+
+
+def save_reference(ref):
+    with _lock:
+        REF_PATH.write_text(json.dumps(ref, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+def load_settings():
+    s = dict(DEFAULT_SETTINGS)
+    if SETTINGS_PATH.exists():
+        s.update(json.loads(SETTINGS_PATH.read_text(encoding="utf-8")))
+    return s
+
+
+def save_settings(s):
+    with _lock:
+        SETTINGS_PATH.write_text(json.dumps(s, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+# ------------------------------------------------------------ helpers
+def get_job(job_id):
+    with connect() as con:
+        r = con.execute("SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone()
+    if not r:
+        return None
+    j = dict(r)
+    for k in ("columns", "fields", "sheets", "addr_cols"):
+        j[k] = json.loads(j[k]) if j.get(k) else ([] if k != "fields" else None)
+    return j
+
+
+def list_keywords():
+    with connect() as con:
+        return [dict(r) for r in con.execute("SELECT * FROM keywords ORDER BY keyword")]
+
+
+def row_to_dict(r):
+    d = dict(r)
+    d["data"] = json.loads(d["data"]) if d.get("data") else {}
+    d["det_candidates"] = json.loads(d["det_candidates"]) if d.get("det_candidates") else []
+    d["needs_review"] = bool(d.get("needs_review"))
+    return d

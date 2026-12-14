@@ -1,0 +1,7 @@
+# local data: uploaded files, decisions, exports, API keys
+data/
+.venv/
+__pycache__/
+*.pyc
+.DS_Store
+Thumbs.db

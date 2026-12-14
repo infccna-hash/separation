@@ -1,0 +1,300 @@
+<!doctype html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Séparation Laghouat / Aflou</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600&family=IBM+Plex+Mono:wght@400;500&family=Noto+Naskh+Arabic:wght@400;600&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="vendor/leaflet/leaflet.css">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header class="top">
+  <div class="brand">
+    <div class="mark">03<span>→</span>A</div>
+    <div>
+      <div class="title">Séparation Laghouat / Aflou</div>
+      <div class="sub">Correction des adresses et répartition des dossiers par nouvelle wilaya</div>
+    </div>
+  </div>
+  <div class="current" id="currentJob">Aucun fichier ouvert</div>
+</header>
+
+<nav class="tabs" id="tabs">
+  <button data-tab="fichier" class="on">1 · Fichier</button>
+  <button data-tab="resultats">2 · Résultats</button>
+  <button data-tab="verif">3 · Vérification <span class="pill" id="pillReview"></span></button>
+  <button data-tab="motscles">4 · Mots-clés &amp; apprentissage</button>
+  <button data-tab="carte">Carte</button>
+  <button data-tab="export">5 · Export</button>
+  <span class="grow"></span>
+  <button data-tab="referentiel">Référentiel</button>
+  <button data-tab="parametres">Paramètres</button>
+</nav>
+
+<div id="taskBar" class="taskbar hidden">
+  <div><b id="taskKind"></b> <span id="taskMsg"></span></div>
+  <div class="progress"><div id="taskProg"></div></div>
+  <span id="taskCount"></span>
+</div>
+
+<main>
+<!-- ============================================================ FICHIER -->
+<section id="tab-fichier" class="tab on">
+  <div class="grid2">
+    <div class="card">
+      <h2>Importer un fichier</h2>
+      <p class="muted">DBF (FoxPro / dBase), Excel (XLSX, XLS) ou CSV. Le fichier original n'est jamais modifié.</p>
+      <label class="drop" id="drop">
+        <input type="file" id="fileInput" accept=".dbf,.xlsx,.xls,.xlsm,.csv,.txt" hidden>
+        <div class="dropin"><b>Déposer le fichier ici</b><span>ou cliquer pour choisir</span></div>
+      </label>
+      <div class="row">
+        <label>Encodage
+          <select id="encUpload">
+            <option value="auto">Automatique</option>
+            <option value="cp1256">Arabe Windows (cp1256)</option>
+            <option value="cp720">Arabe DOS (cp720)</option>
+            <option value="cp864">Arabe DOS (cp864)</option>
+            <option value="cp1252">Français Windows (cp1252)</option>
+            <option value="cp850">Français DOS (cp850)</option>
+            <option value="utf-8">UTF-8</option>
+          </select>
+        </label>
+      </div>
+    </div>
+    <div class="card">
+      <h2>Fichiers déjà traités</h2>
+      <table class="tbl compact" id="jobsTable"><tbody></tbody></table>
+      <p class="muted" id="noJobs">Aucun fichier pour l'instant.</p>
+    </div>
+  </div>
+
+  <div class="card hidden" id="mappingCard">
+    <h2>Colonnes à utiliser</h2>
+    <p class="muted">Les colonnes ont été devinées automatiquement. Vérifiez avant de lancer l'analyse.</p>
+    <div class="mapgrid">
+      <label>Colonne <b>code commune</b>
+        <select id="mapCode"></select></label>
+      <label>Colonne <b>identifiant</b> (n° pension, matricule…)
+        <select id="mapId"></select></label>
+      <label id="sheetWrap" class="hidden">Feuille Excel
+        <select id="mapSheet"></select></label>
+      <label>Encodage lu
+        <select id="mapEnc">
+          <option value="cp1256">cp1256</option><option value="cp720">cp720</option><option value="cp864">cp864</option>
+          <option value="cp1252">cp1252</option><option value="cp850">cp850</option><option value="cp437">cp437</option>
+          <option value="utf-8">utf-8</option></select></label>
+    </div>
+    <div class="field">
+      <div class="lbl">Colonnes <b>adresse</b> (plusieurs possibles : adresse, commune, lieu de résidence…)</div>
+      <div id="mapAddr" class="checks"></div>
+    </div>
+    <div class="scroll"><table class="tbl" id="previewTable"></table></div>
+    <div class="actions">
+      <button class="primary" id="btnAnalyze">Lancer l'analyse</button>
+      <span class="muted" id="rowCount"></span>
+    </div>
+  </div>
+</section>
+
+<!-- ============================================================ RESULTATS -->
+<section id="tab-resultats" class="tab">
+  <div class="kpis" id="kpis"></div>
+  <div class="grid2">
+    <div class="card">
+      <h2>Statut des enregistrements</h2>
+      <div id="statusBars"></div>
+      <details class="help"><summary>Que signifient les statuts ?</summary>
+        <ul>
+          <li><b>CONFIRMÉ</b> : le code et l'adresse désignent la même commune.</li>
+          <li><b>CODE SEUL</b> : code valide, l'adresse ne cite aucune commune.</li>
+          <li><b>MÊME WILAYA</b> : code et adresse différents mais dans la même nouvelle wilaya (la répartition reste sûre).</li>
+          <li><b>ADRESSE SEULE</b> : code absent ou invalide, la commune vient de l'adresse.</li>
+          <li><b>CONFLIT</b> : code et adresse pointent vers des wilayas différentes → à vérifier.</li>
+          <li><b>INCONNU</b> : rien d'exploitable → à vérifier.</li>
+          <li><b>HORS WILAYA</b> : code d'une autre wilaya (ex. 17xx).</li>
+        </ul></details>
+    </div>
+    <div class="card">
+      <h2>Résoudre les cas restants</h2>
+      <div class="steps">
+        <div class="step">
+          <div><b>1. Apprentissage</b><p class="muted">Repère les quartiers / douars que vos données confirmées rattachent toujours à la même commune.</p></div>
+          <button data-goto="motscles">Ouvrir</button>
+        </div>
+        <div class="step">
+          <div><b>2. DeepSeek (IA)</b><p class="muted">Propose une commune pour chaque cas à vérifier. Seuls l'adresse et le code saisi sont envoyés.</p></div>
+          <button id="btnAI">Lancer l'IA</button>
+        </div>
+        <div class="step">
+          <div><b>3. Google Maps</b><p class="muted">Localise l'adresse et propose la commune la plus proche.</p></div>
+          <button id="btnGeo">Lancer la géolocalisation</button>
+        </div>
+        <div class="step">
+          <div><b>4. Vérification manuelle</b><p class="muted">Valider les propositions en un clic ou choisir la commune.</p></div>
+          <button data-goto="verif">Ouvrir</button>
+        </div>
+      </div>
+      <div class="actions">
+        <button id="btnReanalyze">Relancer l'analyse (garde les décisions)</button>
+      </div>
+    </div>
+  </div>
+  <div class="card">
+    <h2>Répartition par commune <span class="muted small">(dossiers décidés)</span></h2>
+    <div id="communeBars" class="communes"></div>
+  </div>
+</section>
+
+<!-- ============================================================ VERIFICATION -->
+<section id="tab-verif" class="tab">
+  <div class="card">
+    <div class="filters">
+      <div class="seg" id="viewSeg">
+        <button data-v="review" class="on">À vérifier</button>
+        <button data-v="ai">Suggestions IA</button>
+        <button data-v="geo">Suggestions Maps</button>
+        <button data-v="aflou">Aflou</button>
+        <button data-v="laghouat">Laghouat</button>
+        <button data-v="autre">Hors wilaya</button>
+        <button data-v="manual">Décidés à la main</button>
+        <button data-v="all">Tout</button>
+      </div>
+      <select id="fStatus"><option value="">Tous statuts</option></select>
+      <select id="fCommune"><option value="">Toutes communes</option></select>
+      <input id="fSearch" type="search" placeholder="Rechercher (adresse, nom, n°…)">
+    </div>
+    <div class="bulk" id="bulkBar">
+      <span id="selCount">0 sélectionné</span>
+      <select id="bulkCode"></select>
+      <button id="btnBulk">Affecter à la sélection</button>
+      <span class="grow"></span>
+      <button id="btnAcceptAI" class="ghost">Accepter toutes les suggestions IA ≥ <input id="aiMin" type="number" value="80" min="0" max="100"> %</button>
+      <button id="btnAcceptGeo" class="ghost">Accepter toutes les suggestions Maps</button>
+      <button id="btnAcceptAddr" class="ghost" title="Pour les conflits : faire confiance à la commune écrite dans l'adresse">Faire confiance à l'adresse</button>
+    </div>
+    <div class="scroll"><table class="tbl review" id="rowsTable"></table></div>
+    <div class="pager"><button id="prev">‹</button><span id="pageInfo"></span><button id="next">›</button></div>
+  </div>
+</section>
+
+<!-- ============================================================ MOTS-CLES -->
+<section id="tab-motscles" class="tab">
+  <div class="grid2">
+    <div class="card">
+      <h2>Tester une adresse</h2>
+      <div class="row">
+        <input id="tCode" placeholder="Code saisi" style="max-width:110px">
+        <input id="tAddr" placeholder="Ex. Hai Rahmania afflou wilaya de laghouat" dir="auto">
+      </div>
+      <div id="tResult" class="testres muted">Le résultat s'affiche pendant la saisie.</div>
+      <h2 class="mt">Ajouter un mot-clé</h2>
+      <p class="muted">Un quartier, douar, cité ou lieu-dit qui appartient toujours à une commune. Les mots-clés passent avant tout le reste.</p>
+      <div class="row">
+        <input id="kWord" placeholder="Ex. Hai Rahmania / حي الرحمانية" dir="auto">
+        <select id="kCode"></select>
+        <button class="primary" id="btnAddKw">Ajouter</button>
+      </div>
+      <table class="tbl compact" id="kwTable"></table>
+    </div>
+    <div class="card">
+      <h2>Apprentissage automatique</h2>
+      <p class="muted">Termes trouvés dans les dossiers déjà confirmés et presque toujours liés à la même commune. Cochez ceux qui sont justes, ajoutez-les, puis relancez l'analyse.</p>
+      <div class="row small">
+        <label>Occurrences min <input id="lSupport" type="number" value="3" min="2" style="width:70px"></label>
+        <label>Pureté min <input id="lPurity" type="number" value="90" min="50" max="100" style="width:70px"> %</label>
+        <button id="btnLearn">Rechercher</button>
+      </div>
+      <div class="scroll short"><table class="tbl compact" id="learnTable"></table></div>
+      <div class="actions"><button class="primary" id="btnAddLearned">Ajouter la sélection et relancer l'analyse</button></div>
+      <h2 class="mt">Mots fréquents dans les cas à vérifier</h2>
+      <p class="muted">Si l'un de ces mots désigne un lieu connu, rattachez-le à sa commune.</p>
+      <div id="unknownTerms" class="chips"></div>
+    </div>
+  </div>
+</section>
+
+<!-- ============================================================ CARTE -->
+<section id="tab-carte" class="tab">
+  <div class="card">
+    <h2>Carte</h2>
+    <p class="muted">Centres des communes (cercles) et adresses localisées par Google Maps (points). <span class="dot aflou"></span> Aflou <span class="dot laghouat"></span> Laghouat <span class="dot rev"></span> à vérifier</p>
+    <div id="map"></div>
+  </div>
+</section>
+
+<!-- ============================================================ EXPORT -->
+<section id="tab-export" class="tab">
+  <div class="card narrow">
+    <h2>Exporter</h2>
+    <p class="muted">Un fichier par wilaya (Aflou, Laghouat), un fichier « À vérifier », un fichier « Hors wilaya » et un rapport Excel. Les colonnes d'origine sont conservées, avec en plus : NV_WILAYA, NV_CODE, NV_COMMUN, NV_CODOFF, STATUT, DECIDE_PAR, CONFIANCE.</p>
+    <div class="checks">
+      <label><input type="checkbox" id="xDbf" checked> DBF (même structure et encodage que l'original)</label>
+      <label><input type="checkbox" id="xXlsx" checked> Excel</label>
+      <label><input type="checkbox" id="xFix"> Corriger aussi la colonne code commune d'origine</label>
+    </div>
+    <div class="actions"><button class="primary" id="btnExport">Générer les fichiers</button></div>
+    <div id="exportResult"></div>
+  </div>
+</section>
+
+<!-- ============================================================ REFERENTIEL -->
+<section id="tab-referentiel" class="tab">
+  <div class="card">
+    <h2>Référentiel des communes</h2>
+    <p class="muted">Loi n° 26-06 du 4 avril 2026 : 12 communes forment la wilaya d'Aflou. Ajoutez les orthographes rencontrées, les autres codes utilisés par votre système et, dès publication, les nouveaux codes officiels.</p>
+    <div class="row">
+      <label>Code wilaya Aflou <input id="wcAflou" style="width:80px"></label>
+      <label>Code wilaya Laghouat <input id="wcLaghouat" style="width:80px"></label>
+    </div>
+    <div class="scroll"><table class="tbl ref" id="refTable"></table></div>
+    <div class="actions">
+      <button class="primary" id="btnSaveRef">Enregistrer</button>
+      <button id="btnCentroids">Localiser les centres (Google Maps)</button>
+      <button class="ghost danger" id="btnResetRef">Revenir au référentiel d'origine</button>
+    </div>
+  </div>
+</section>
+
+<!-- ============================================================ PARAMETRES -->
+<section id="tab-parametres" class="tab">
+  <div class="grid2">
+    <div class="card">
+      <h2>DeepSeek</h2>
+      <label class="blk">Clé API <input id="sDsKey" placeholder="sk-…" autocomplete="off"></label>
+      <div class="row">
+        <label>Modèle <input id="sDsModel"></label>
+        <label>Adresse API <input id="sDsUrl"></label>
+      </div>
+      <div class="row">
+        <label>Lignes par requête <input id="sDsBatch" type="number" min="5" max="80"></label>
+        <label>Acceptation auto si confiance ≥ <input id="sDsAuto" type="number" min="0" max="101"> %</label>
+      </div>
+      <p class="muted small">Mettre 101 pour ne jamais accepter automatiquement (tout reste en suggestion).</p>
+      <div class="actions"><button id="btnTestDs">Tester</button><span id="dsTest" class="muted"></span></div>
+    </div>
+    <div class="card">
+      <h2>Google Maps</h2>
+      <label class="blk">Clé API (Geocoding API activée) <input id="sGKey" placeholder="AIza…" autocomplete="off"></label>
+      <div class="row">
+        <label>Distance max au centre <input id="sGKm" type="number" min="5" max="200"> km</label>
+        <label class="inline"><input type="checkbox" id="sGAuto"> Accepter automatiquement quand Google nomme la commune</label>
+      </div>
+      <div class="actions"><button id="btnTestG">Tester</button><span id="gTest" class="muted"></span></div>
+    </div>
+  </div>
+  <div class="card">
+    <h2>Confidentialité</h2>
+    <p class="muted">Tout tourne sur cet ordinateur. Seuls le texte de l'adresse et le code saisi (sans nom, n° de pension, NIN ni montant) sont envoyés à DeepSeek et à Google, et uniquement pour les cas que vous soumettez. Les clés sont stockées dans <code>data/settings.json</code>.</p>
+    <div class="actions"><button class="primary" id="btnSaveSettings">Enregistrer les paramètres</button><span id="setSaved" class="muted"></span></div>
+  </div>
+</section>
+</main>
+
+<div id="toast"></div>
+<script src="vendor/leaflet/leaflet.js"></script>
+<script src="app.js"></script>
+</body>
+</html>

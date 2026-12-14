@@ -1,0 +1,739 @@
+"""Séparation Laghouat / Aflou — local web app (FastAPI)."""
+import json
+import re
+import shutil
+import threading
+import traceback
+import zipfile
+from datetime import datetime
+from pathlib import Path
+
+from fastapi import Body, FastAPI, File, Form, HTTPException, UploadFile
+from fastapi.responses import FileResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
+
+from . import ai_deepseek, geo_google
+from .io_files import read_table, write_dbf, write_excel
+from .matcher import (CODE_SEUL, CONFIRME, CONFLIT, HORS_WILAYA, INCONNU, MEME_WILAYA, ADRESSE_SEULE, Matcher,
+                      frequent_unknown_terms, learn_terms)
+from .normalize import norm_code
+from .reference_default import AFLOU, LAGHOUAT, default_reference
+from .storage import (BASE, EXPORTS, ROW_COLS, UPLOADS, connect, get_job, init_db, list_keywords, load_reference,
+                      load_settings, row_to_dict, save_reference, save_settings)
+
+app = FastAPI(title="Séparation Laghouat / Aflou")
+init_db()
+
+TASKS = {}          # job_id -> progress dict
+_task_lock = threading.Lock()
+
+
+def matcher():
+    return Matcher(load_reference(), list_keywords())
+
+
+def start_task(job_id, kind, fn, *args):
+    with _task_lock:
+        t = TASKS.get(job_id)
+        if t and t["state"] == "running":
+            raise HTTPException(409, f"Une tâche est déjà en cours ({t['kind']}).")
+        TASKS[job_id] = {"kind": kind, "state": "running", "done": 0, "total": 0, "message": "", "started": datetime.now().isoformat()}
+
+    def run():
+        try:
+            fn(job_id, TASKS[job_id], *args)
+            TASKS[job_id]["state"] = "done"
+        except Exception as e:  # noqa: BLE001
+            traceback.print_exc()
+            TASKS[job_id]["state"] = "error"
+            TASKS[job_id]["message"] = str(e)
+
+    threading.Thread(target=run, daemon=True).start()
+    return TASKS[job_id]
+
+
+# ------------------------------------------------------------------ guessing columns
+CODE_NAME = re.compile(r"(code|cod|cde).*(com|cne)|^(com|cne|commune|code_?c|codcom|cod_com|c_com)", re.I)
+ADDR_NAME = re.compile(r"adr|addr|adress|address|domic|resid|lieu|عنوان|سكن|commune|localit|ville|quartier", re.I)
+
+
+def guess_columns(columns, rows, m: Matcher):
+    sample = rows[:1500]
+    code_scores, addr_scores = {}, {}
+    for col in columns:
+        vals = [str(r.get(col, "")).strip() for r in sample]
+        filled = [v for v in vals if v]
+        if not filled:
+            continue
+        ok = sum(1 for v in filled if m.resolve_code(v)[1] == "ok")
+        short_num = sum(1 for v in filled if re.fullmatch(r"\d{3,5}(\.0)?", v))
+        code_scores[col] = ok / len(filled) + (0.3 if CODE_NAME.search(col) else 0) + 0.1 * short_num / len(filled)
+        letters = sum(1 for v in filled if re.search(r"[A-Za-zء-ي]{3,}", v))
+        if letters / len(filled) < 0.3:
+            continue
+        found = sum(1 for v in filled[:600] if m.detect(v)["code"])
+        avg_len = sum(len(v) for v in filled) / len(filled)
+        addr_scores[col] = found / min(len(filled), 600) + (0.4 if ADDR_NAME.search(col) else 0) + min(avg_len, 40) / 200
+    code_col = max(code_scores, key=code_scores.get) if code_scores and max(code_scores.values()) > 0.3 else ""
+    addr = sorted(((s, c) for c, s in addr_scores.items() if c != code_col and s >= 0.35), reverse=True)
+    addr_cols = [c for _, c in addr[:3]]
+    id_col = ""
+    for col in columns:
+        if re.search(r"^(id|num|matric|n_?pens|npens|nss|dossier|ident|code_?pens)", col, re.I) and col != code_col:
+            id_col = col
+            break
+    return code_col, addr_cols, id_col
+
+
+def job_summary(job):
+    with connect() as con:
+        stats = {r["status"]: r["n"] for r in con.execute(
+            "SELECT status, COUNT(*) n FROM rows WHERE job_id=? GROUP BY status", (job["id"],))}
+        wil = {}
+        for r in con.execute(
+            "SELECT CASE WHEN needs_review=1 THEN 'A_VERIFIER' ELSE COALESCE(NULLIF(final_wilaya,''),'A_VERIFIER') END w,"
+            " COUNT(*) n FROM rows WHERE job_id=? GROUP BY w", (job["id"],)):
+            wil[r["w"]] = r["n"]
+        communes = [dict(r) for r in con.execute(
+            "SELECT final_code code, COUNT(*) n FROM rows WHERE job_id=? AND needs_review=0 AND final_code<>''"
+            " GROUP BY final_code ORDER BY final_code", (job["id"],))]
+        by = {r["decided_by"] or "": r["n"] for r in con.execute(
+            "SELECT decided_by, COUNT(*) n FROM rows WHERE job_id=? GROUP BY decided_by", (job["id"],))}
+        ai_pending = con.execute(
+            "SELECT COUNT(*) FROM rows WHERE job_id=? AND needs_review=1 AND ai_code<>'' AND ai_code IS NOT NULL",
+            (job["id"],)).fetchone()[0]
+        geo_pending = con.execute(
+            "SELECT COUNT(*) FROM rows WHERE job_id=? AND needs_review=1 AND geo_code<>'' AND geo_code IS NOT NULL",
+            (job["id"],)).fetchone()[0]
+    return {"status": stats, "wilaya": wil, "communes": communes, "decided_by": by,
+            "ai_pending": ai_pending, "geo_pending": geo_pending}
+
+
+def public_job(job):
+    j = {k: v for k, v in job.items() if k != "path"}
+    return j
+
+
+# ------------------------------------------------------------------ upload / jobs
+@app.post("/api/upload")
+async def upload(file: UploadFile = File(...), encoding: str = Form("auto")):
+    name = Path(file.filename or "fichier").name
+    ext = Path(name).suffix.lower()
+    if ext not in (".dbf", ".xlsx", ".xlsm", ".xls", ".csv", ".txt"):
+        raise HTTPException(400, "Formats acceptés : DBF, XLSX, XLS, CSV.")
+    stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    dest = UPLOADS / f"{stamp}_{re.sub(r'[^A-Za-z0-9._-]', '_', name)}"
+    with dest.open("wb") as f:
+        shutil.copyfileobj(file.file, f)
+    # DBF memo files (.fpt/.dbt) are not needed for addresses; ignored if absent
+    try:
+        t = read_table(dest, encoding)
+    except Exception as e:  # noqa: BLE001
+        raise HTTPException(400, f"Lecture impossible : {e}")
+    m = matcher()
+    code_col, addr_cols, id_col = guess_columns(t["columns"], t["rows"], m)
+    with connect() as con:
+        cur = con.execute(
+            "INSERT INTO jobs(name, filename, path, ext, encoding, sheet, language_driver, columns, fields, sheets,"
+            " code_col, addr_cols, id_col, row_count) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (Path(name).stem, name, str(dest), ext, t["encoding"], t.get("sheet", ""), t.get("language_driver", 0),
+             json.dumps(t["columns"], ensure_ascii=False), json.dumps(t["fields"]) if t["fields"] else None,
+             json.dumps(t["sheets"], ensure_ascii=False), code_col, json.dumps(addr_cols, ensure_ascii=False),
+             id_col, len(t["rows"])))
+        job_id = cur.lastrowid
+    job = get_job(job_id)
+    return {"job": public_job(job), "preview": t["rows"][:15]}
+
+
+@app.post("/api/jobs/{job_id}/reload")
+def reload_file(job_id: int, payload: dict = Body(...)):
+    job = _job(job_id)
+    enc = payload.get("encoding") or job["encoding"]
+    sheet = payload.get("sheet") or job.get("sheet")
+    t = read_table(job["path"], enc, sheet)
+    m = matcher()
+    code_col, addr_cols, id_col = guess_columns(t["columns"], t["rows"], m)
+    with connect() as con:
+        con.execute("UPDATE jobs SET encoding=?, sheet=?, columns=?, code_col=?, addr_cols=?, id_col=?, row_count=?"
+                    " WHERE id=?", (t["encoding"], t.get("sheet", ""), json.dumps(t["columns"], ensure_ascii=False),
+                                     code_col, json.dumps(addr_cols, ensure_ascii=False), id_col, len(t["rows"]), job_id))
+    return {"job": public_job(get_job(job_id)), "preview": t["rows"][:15]}
+
+
+@app.get("/api/jobs/{job_id}/preview")
+def preview(job_id: int):
+    job = _job(job_id)
+    t = read_table(job["path"], job["encoding"], job.get("sheet") or None)
+    return {"job": public_job(job), "preview": t["rows"][:15]}
+
+
+@app.get("/api/jobs")
+def jobs():
+    with connect() as con:
+        out = [dict(r) for r in con.execute(
+            "SELECT id, name, filename, ext, row_count, analyzed, created FROM jobs ORDER BY id DESC")]
+    return out
+
+
+def _job(job_id):
+    job = get_job(job_id)
+    if not job:
+        raise HTTPException(404, "Fichier introuvable.")
+    return job
+
+
+@app.get("/api/jobs/{job_id}")
+def job_detail(job_id: int):
+    job = _job(job_id)
+    return {"job": public_job(job), "summary": job_summary(job) if job["analyzed"] else None,
+            "task": TASKS.get(job_id)}
+
+
+@app.delete("/api/jobs/{job_id}")
+def job_delete(job_id: int):
+    job = _job(job_id)
+    with connect() as con:
+        con.execute("DELETE FROM rows WHERE job_id=?", (job_id,))
+        con.execute("DELETE FROM jobs WHERE id=?", (job_id,))
+    try:
+        Path(job["path"]).unlink(missing_ok=True)
+    except OSError:
+        pass
+    shutil.rmtree(EXPORTS / str(job_id), ignore_errors=True)
+    return {"ok": True}
+
+
+@app.get("/api/jobs/{job_id}/task")
+def task(job_id: int):
+    return TASKS.get(job_id) or {"state": "idle"}
+
+
+# ------------------------------------------------------------------ analysis
+def _addr_of(row, addr_cols):
+    parts = [str(row.get(c, "")).strip() for c in addr_cols]
+    return " , ".join(p for p in parts if p)
+
+
+def run_analysis(job_id, prog, code_col, addr_cols, id_col):
+    job = get_job(job_id)
+    t = read_table(job["path"], job["encoding"], job.get("sheet") or None)
+    rows = t["rows"]
+    prog["total"] = len(rows)
+    m = matcher()
+    with connect() as con:
+        kept = {r["idx"]: dict(r) for r in con.execute(
+            "SELECT idx, final_code, final_wilaya, decided_by, ai_code, ai_conf, ai_reason, geo_lat, geo_lng,"
+            " geo_code, geo_label, geo_dist, note FROM rows WHERE job_id=?", (job_id,))}
+        con.execute("DELETE FROM rows WHERE job_id=?", (job_id,))
+        batch = []
+        for i, r in enumerate(rows):
+            addr = _addr_of(r, addr_cols)
+            code_raw = str(r.get(code_col, "")).strip() if code_col else ""
+            c = m.classify(code_raw, addr)
+            rec = {
+                "job_id": job_id, "idx": i, "data": json.dumps(r, ensure_ascii=False),
+                "code_raw": code_raw, "address": addr,
+                "code_norm": c["code_norm"], "code_kind": c["code_kind"], "det_code": c["det_code"],
+                "det_method": c["det_method"], "det_score": c["det_score"],
+                "det_candidates": json.dumps(c["det_candidates"]), "det_keyword": c["det_keyword"],
+                "status": c["status"], "final_code": c["final_code"], "final_wilaya": c["final_wilaya"],
+                "confidence": c["confidence"], "needs_review": int(c["needs_review"]), "decided_by": "AUTO",
+                "ai_code": "", "ai_conf": None, "ai_reason": "", "geo_lat": None, "geo_lng": None,
+                "geo_code": "", "geo_label": "", "geo_dist": None, "note": "",
+            }
+            k = kept.get(i)
+            if k:
+                for f in ("ai_code", "ai_conf", "ai_reason", "geo_lat", "geo_lng", "geo_code", "geo_label",
+                          "geo_dist", "note"):
+                    rec[f] = k[f] if k[f] is not None else rec[f]
+                if k["decided_by"] in ("MANUEL", "IA", "GEO"):
+                    rec.update(final_code=k["final_code"], final_wilaya=k["final_wilaya"],
+                               decided_by=k["decided_by"], needs_review=0)
+            batch.append(tuple(rec[c] for c in ROW_COLS))
+            if len(batch) >= 2000:
+                _insert(con, batch)
+                batch = []
+                prog["done"] = i + 1
+        if batch:
+            _insert(con, batch)
+        prog["done"] = len(rows)
+        con.execute("UPDATE jobs SET code_col=?, addr_cols=?, id_col=?, analyzed=1, row_count=? WHERE id=?",
+                    (code_col, json.dumps(addr_cols, ensure_ascii=False), id_col, len(rows), job_id))
+
+
+def _insert(con, batch):
+    con.executemany(f"INSERT INTO rows({','.join(ROW_COLS)}) VALUES({','.join('?' * len(ROW_COLS))})", batch)
+
+
+@app.post("/api/jobs/{job_id}/analyze")
+def analyze(job_id: int, payload: dict = Body(...)):
+    job = _job(job_id)
+    code_col = payload.get("code_col", job["code_col"]) or ""
+    addr_cols = payload.get("addr_cols", job["addr_cols"]) or []
+    id_col = payload.get("id_col", job["id_col"]) or ""
+    if not code_col and not addr_cols:
+        raise HTTPException(400, "Choisissez au moins la colonne code commune ou une colonne adresse.")
+    for c in [code_col, id_col, *addr_cols]:
+        if c and c not in job["columns"]:
+            raise HTTPException(400, f"Colonne inconnue : {c}")
+    return start_task(job_id, "analyse", run_analysis, code_col, addr_cols, id_col)
+
+
+# ------------------------------------------------------------------ rows / review
+FILTERS = {
+    "review": "needs_review=1",
+    "aflou": "needs_review=0 AND final_wilaya='AFLOU'",
+    "laghouat": "needs_review=0 AND final_wilaya='LAGHOUAT'",
+    "autre": "needs_review=0 AND final_wilaya='AUTRE'",
+    "ai": "needs_review=1 AND ai_code<>'' AND ai_code IS NOT NULL",
+    "geo": "needs_review=1 AND geo_code<>'' AND geo_code IS NOT NULL",
+    "manual": "decided_by IN ('MANUEL','IA','GEO')",
+    "all": "1=1",
+}
+
+
+@app.get("/api/jobs/{job_id}/rows")
+def rows(job_id: int, view: str = "review", status: str = "", commune: str = "", q: str = "",
+         page: int = 1, size: int = 50):
+    _job(job_id)
+    where = ["job_id=?", FILTERS.get(view, "1=1")]
+    args = [job_id]
+    if status:
+        where.append("status=?")
+        args.append(status)
+    if commune:
+        where.append("(final_code=? OR code_norm=? OR det_code=?)")
+        args += [commune] * 3
+    if q:
+        where.append("(address LIKE ? OR code_raw LIKE ? OR data LIKE ?)")
+        args += [f"%{q}%"] * 3
+    size = max(10, min(500, size))
+    w = " AND ".join(where)
+    with connect() as con:
+        total = con.execute(f"SELECT COUNT(*) FROM rows WHERE {w}", args).fetchone()[0]
+        items = [row_to_dict(r) for r in con.execute(
+            f"SELECT * FROM rows WHERE {w} ORDER BY idx LIMIT ? OFFSET ?", args + [size, (page - 1) * size])]
+    return {"total": total, "page": page, "size": size, "items": items}
+
+
+@app.post("/api/jobs/{job_id}/decide")
+def decide(job_id: int, payload: dict = Body(...)):
+    _job(job_id)
+    idxs = [int(i) for i in payload.get("idxs", [])]
+    code = (payload.get("code") or "").strip()
+    note = payload.get("note")
+    ref = load_reference()
+    by_code = {c["code"]: c for c in ref["communes"]}
+    if code == "AUTRE":
+        wil = "AUTRE"
+        code = ""
+    elif code == "RESET":
+        with connect() as con:
+            con.executemany("UPDATE rows SET decided_by='AUTO', needs_review=CASE WHEN status IN ('CONFLIT','INCONNU')"
+                            " THEN 1 ELSE needs_review END WHERE job_id=? AND idx=?", [(job_id, i) for i in idxs])
+        return {"updated": len(idxs)}
+    elif code in by_code:
+        wil = by_code[code]["wilaya"]
+    else:
+        raise HTTPException(400, "Commune inconnue.")
+    with connect() as con:
+        for i in idxs:
+            con.execute("UPDATE rows SET final_code=?, final_wilaya=?, decided_by='MANUEL', needs_review=0,"
+                        " confidence=100, note=COALESCE(?, note) WHERE job_id=? AND idx=?",
+                        (code, wil, note, job_id, i))
+    return {"updated": len(idxs)}
+
+
+@app.post("/api/jobs/{job_id}/accept")
+def accept(job_id: int, payload: dict = Body(...)):
+    """Bulk-accept suggestions: source = ai | geo | code | address."""
+    _job(job_id)
+    source = payload.get("source")
+    min_conf = int(payload.get("min_conf", 80))
+    ref = load_reference()
+    wil = {c["code"]: c["wilaya"] for c in ref["communes"]}
+    n = 0
+    with connect() as con:
+        if source == "ai":
+            rs = con.execute("SELECT idx, ai_code c FROM rows WHERE job_id=? AND needs_review=1 AND ai_code<>''"
+                             " AND ai_conf>=?", (job_id, min_conf)).fetchall()
+            tag = "IA"
+        elif source == "geo":
+            rs = con.execute("SELECT idx, geo_code c FROM rows WHERE job_id=? AND needs_review=1 AND geo_code<>''",
+                             (job_id,)).fetchall()
+            tag = "GEO"
+        elif source == "code":
+            rs = con.execute("SELECT idx, code_norm c FROM rows WHERE job_id=? AND needs_review=1 AND code_norm<>''",
+                             (job_id,)).fetchall()
+            tag = "MANUEL"
+        elif source == "address":
+            rs = con.execute("SELECT idx, det_code c FROM rows WHERE job_id=? AND needs_review=1 AND det_code<>''"
+                             " AND det_score>=?", (job_id, min_conf)).fetchall()
+            tag = "MANUEL"
+        else:
+            raise HTTPException(400, "Source inconnue.")
+        for r in rs:
+            if r["c"] in wil:
+                con.execute("UPDATE rows SET final_code=?, final_wilaya=?, decided_by=?, needs_review=0"
+                            " WHERE job_id=? AND idx=?", (r["c"], wil[r["c"]], tag, job_id, r["idx"]))
+                n += 1
+    return {"updated": n}
+
+
+# ------------------------------------------------------------------ AI
+def run_ai(job_id, prog, scope, limit):
+    s = load_settings()
+    ref = load_reference()
+    kws = list_keywords()
+    cond = {"review": "needs_review=1 AND (ai_code IS NULL OR ai_code='') AND (ai_conf IS NULL)",
+            "review_all": "needs_review=1"}[scope]
+    with connect() as con:
+        rs = [dict(r) for r in con.execute(
+            f"SELECT idx, code_raw, address FROM rows WHERE job_id=? AND {cond} AND address<>'' ORDER BY idx LIMIT ?",
+            (job_id, limit))]
+    prog["total"] = len(rs)
+    bs = max(5, min(80, int(s.get("ai_batch_size") or 40)))
+    auto = int(s.get("ai_auto_accept") or 101)
+    wil = {c["code"]: c["wilaya"] for c in ref["communes"]}
+    for k in range(0, len(rs), bs):
+        chunk = rs[k:k + bs]
+        items = [{"i": r["idx"], "code_saisi": r["code_raw"], "adresse": r["address"][:300]} for r in chunk]
+        res = ai_deepseek.classify_batch(s, ref, kws, items)
+        with connect() as con:
+            for r in chunk:
+                a = res.get(r["idx"]) or {"code": "", "conf": 0, "reason": "pas de réponse"}
+                con.execute("UPDATE rows SET ai_code=?, ai_conf=?, ai_reason=? WHERE job_id=? AND idx=?",
+                            (a["code"], a["conf"], a["reason"], job_id, r["idx"]))
+                if a["code"] and a["conf"] >= auto:
+                    con.execute("UPDATE rows SET final_code=?, final_wilaya=?, decided_by='IA', needs_review=0"
+                                " WHERE job_id=? AND idx=? AND decided_by NOT IN ('MANUEL')",
+                                (a["code"], wil[a["code"]], job_id, r["idx"]))
+        prog["done"] = min(len(rs), k + bs)
+
+
+@app.post("/api/jobs/{job_id}/ai")
+def ai(job_id: int, payload: dict = Body(default={})):
+    _job(job_id)
+    if not load_settings().get("deepseek_api_key"):
+        raise HTTPException(400, "Ajoutez d'abord votre clé DeepSeek dans Paramètres.")
+    scope = payload.get("scope", "review")
+    if scope not in ("review", "review_all"):
+        scope = "review"
+    limit = int(payload.get("limit", 2000))
+    return start_task(job_id, "ia", run_ai, scope, limit)
+
+
+# ------------------------------------------------------------------ Google Maps
+def run_geo(job_id, prog, limit):
+    s = load_settings()
+    key = s.get("google_api_key")
+    ref = load_reference()
+    if any(c.get("lat") is None for c in ref["communes"]):
+        prog["message"] = "Localisation des centres de communes…"
+        geo_google.ensure_centroids(ref, key)
+        save_reference(ref)
+    m = Matcher(ref, list_keywords())
+    with connect() as con:
+        rs = [dict(r) for r in con.execute(
+            "SELECT idx, address FROM rows WHERE job_id=? AND needs_review=1 AND geo_lat IS NULL AND address<>''"
+            " ORDER BY idx LIMIT ?", (job_id, limit))]
+    prog["total"] = len(rs)
+    prog["message"] = ""
+    wil = {c["code"]: c["wilaya"] for c in ref["communes"]}
+    auto = bool(s.get("geo_auto_accept"))
+    for i, r in enumerate(rs):
+        g = geo_google.locate(r["address"], ref, m, key, float(s.get("geo_max_km") or 45))
+        with connect() as con:
+            if g:
+                con.execute("UPDATE rows SET geo_lat=?, geo_lng=?, geo_code=?, geo_label=?, geo_dist=? WHERE job_id=? AND idx=?",
+                            (g["lat"], g["lng"], g["code"], f'{g["label"]} — {g["how"]}', g["dist"], job_id, r["idx"]))
+                if auto and g["code"] and g["how"].startswith("Google:"):
+                    con.execute("UPDATE rows SET final_code=?, final_wilaya=?, decided_by='GEO', needs_review=0"
+                                " WHERE job_id=? AND idx=? AND decided_by<>'MANUEL'",
+                                (g["code"], wil[g["code"]], job_id, r["idx"]))
+            else:
+                con.execute("UPDATE rows SET geo_lat=0, geo_lng=0, geo_code='', geo_label='introuvable'"
+                            " WHERE job_id=? AND idx=?", (job_id, r["idx"]))
+        prog["done"] = i + 1
+
+
+@app.post("/api/jobs/{job_id}/geo")
+def geo(job_id: int, payload: dict = Body(default={})):
+    _job(job_id)
+    if not load_settings().get("google_api_key"):
+        raise HTTPException(400, "Ajoutez d'abord votre clé Google Maps dans Paramètres.")
+    return start_task(job_id, "geo", run_geo, int(payload.get("limit", 1000)))
+
+
+@app.get("/api/jobs/{job_id}/map")
+def map_points(job_id: int):
+    with connect() as con:
+        pts = [dict(r) for r in con.execute(
+            "SELECT idx, address, geo_lat lat, geo_lng lng, geo_code, final_code, final_wilaya, needs_review"
+            " FROM rows WHERE job_id=? AND geo_lat IS NOT NULL AND geo_lat<>0 LIMIT 5000", (job_id,))]
+    ref = load_reference()
+    return {"points": pts, "communes": [{k: c[k] for k in ("code", "name_fr", "wilaya", "lat", "lng")}
+                                         for c in ref["communes"]]}
+
+
+# ------------------------------------------------------------------ patterns / keywords
+@app.get("/api/jobs/{job_id}/learn")
+def learn(job_id: int, min_support: int = 3, min_purity: float = 0.9):
+    _job(job_id)
+    m = matcher()
+    with connect() as con:
+        rs = [(r["address"], r["final_code"], r["status"]) for r in con.execute(
+            "SELECT address, final_code, status FROM rows WHERE job_id=? AND needs_review=0 AND"
+            " (status='CONFIRME' OR decided_by='MANUEL')", (job_id,))]
+        pending = [r["address"] for r in con.execute(
+            "SELECT address FROM rows WHERE job_id=? AND needs_review=1", (job_id,))]
+    sugg = learn_terms(rs, m, min_support=min_support, min_purity=min_purity)
+    # how many rows to review each suggestion would solve
+    from .normalize import norm_phrase
+    pend_norm = [" " + norm_phrase(a) + " " for a in pending]
+    for s in sugg:
+        t = " " + s["term"] + " "
+        s["would_fix"] = sum(1 for p in pend_norm if t in p)
+    sugg.sort(key=lambda s: (-s["would_fix"], -s["support"]))
+    return {"suggestions": sugg[:150], "unknown": frequent_unknown_terms(pending, m, 40)}
+
+
+@app.get("/api/keywords")
+def keywords_get():
+    return list_keywords()
+
+
+@app.post("/api/keywords")
+def keywords_add(payload: dict = Body(...)):
+    ref = load_reference()
+    codes = {c["code"] for c in ref["communes"]}
+    items = payload.get("items") or [payload]
+    n = 0
+    with connect() as con:
+        for it in items:
+            kw = (it.get("keyword") or "").strip()
+            code = (it.get("code") or "").strip()
+            if not kw or code not in codes:
+                continue
+            con.execute("INSERT INTO keywords(keyword, code, note) VALUES(?,?,?) ON CONFLICT(keyword) DO UPDATE"
+                        " SET code=excluded.code, note=excluded.note", (kw, code, it.get("note", "")))
+            n += 1
+    return {"added": n}
+
+
+@app.delete("/api/keywords/{kid}")
+def keywords_del(kid: int):
+    with connect() as con:
+        con.execute("DELETE FROM keywords WHERE id=?", (kid,))
+    return {"ok": True}
+
+
+@app.post("/api/test-address")
+def test_address(payload: dict = Body(...)):
+    m = matcher()
+    r = m.classify(payload.get("code", ""), payload.get("address", ""))
+    return r
+
+
+# ------------------------------------------------------------------ reference & settings
+@app.get("/api/reference")
+def reference_get():
+    return load_reference()
+
+
+@app.put("/api/reference")
+def reference_put(ref: dict = Body(...)):
+    if not isinstance(ref.get("communes"), list) or not ref["communes"]:
+        raise HTTPException(400, "Référentiel invalide.")
+    for c in ref["communes"]:
+        if c.get("wilaya") not in (AFLOU, LAGHOUAT):
+            raise HTTPException(400, f"Wilaya invalide pour {c.get('code')}")
+        c["code"] = norm_code(c["code"])
+        c["variants"] = [v.strip() for v in c.get("variants", []) if v and v.strip()]
+        c["alt_codes"] = [a.strip() for a in c.get("alt_codes", []) if a and a.strip()]
+    save_reference(ref)
+    return {"ok": True}
+
+
+@app.post("/api/reference/reset")
+def reference_reset():
+    save_reference(default_reference())
+    return {"ok": True}
+
+
+@app.post("/api/reference/centroids")
+def reference_centroids():
+    s = load_settings()
+    ref = load_reference()
+    n = geo_google.ensure_centroids(ref, s.get("google_api_key"), force=True)
+    save_reference(ref)
+    return {"updated": n}
+
+
+def _mask(k):
+    return (k[:4] + "…" + k[-4:]) if k and len(k) > 10 else ("•••" if k else "")
+
+
+@app.get("/api/settings")
+def settings_get():
+    s = load_settings()
+    out = dict(s)
+    out["deepseek_api_key"] = _mask(s["deepseek_api_key"])
+    out["google_api_key"] = _mask(s["google_api_key"])
+    out["has_deepseek"] = bool(s["deepseek_api_key"])
+    out["has_google"] = bool(s["google_api_key"])
+    return out
+
+
+@app.put("/api/settings")
+def settings_put(payload: dict = Body(...)):
+    s = load_settings()
+    for k in s:
+        if k not in payload:
+            continue
+        v = payload[k]
+        if k in ("deepseek_api_key", "google_api_key"):
+            if v is None or "…" in str(v) or v == "•••":
+                continue  # unchanged masked value
+            v = str(v).strip()
+        s[k] = v
+    save_settings(s)
+    return settings_get()
+
+
+@app.post("/api/settings/test")
+def settings_test(payload: dict = Body(...)):
+    s = load_settings()
+    which = payload.get("which")
+    try:
+        if which == "deepseek":
+            r = ai_deepseek.test_connection(s)
+            return {"ok": bool(r and r.get("code") == "0319"), "detail": r}
+        if which == "google":
+            g = geo_google.geocode("Aflou, Algérie", s.get("google_api_key"))
+            return {"ok": bool(g), "detail": g}
+    except Exception as e:  # noqa: BLE001
+        return {"ok": False, "detail": str(e)}
+    raise HTTPException(400, "?")
+
+
+# ------------------------------------------------------------------ export
+NEW_FIELDS = [("NV_WILAYA", 10), ("NV_CODE", 6), ("NV_COMMUN", 30), ("NV_CODOFF", 8),
+              ("STATUT", 14), ("DECIDE_PAR", 8), ("CONFIANCE", 3)]
+
+
+def _new_values(r, by_code, fix_code):
+    c = by_code.get(r["final_code"])
+    wil = "A_VERIFIER" if r["needs_review"] else (r["final_wilaya"] or "A_VERIFIER")
+    return {
+        "NV_WILAYA": wil,
+        "NV_CODE": r["final_code"] or "",
+        "NV_COMMUN": c["name_fr"] if c else "",
+        "NV_CODOFF": (c.get("new_code") or "") if c else "",
+        "STATUT": r["status"],
+        "DECIDE_PAR": r["decided_by"] or "",
+        "CONFIANCE": str(r["confidence"] if r["confidence"] is not None else ""),
+    }
+
+
+@app.post("/api/jobs/{job_id}/export")
+def export(job_id: int, payload: dict = Body(default={})):
+    job = _job(job_id)
+    if not job["analyzed"]:
+        raise HTTPException(400, "Lancez d'abord l'analyse.")
+    fmt = payload.get("formats") or (["dbf", "xlsx"] if job["ext"] == ".dbf" else ["xlsx"])
+    fix_code = bool(payload.get("fix_code"))
+    ref = load_reference()
+    by_code = {c["code"]: c for c in ref["communes"]}
+    outdir = EXPORTS / str(job_id)
+    shutil.rmtree(outdir, ignore_errors=True)
+    outdir.mkdir(parents=True)
+
+    with connect() as con:
+        all_rows = [row_to_dict(r) for r in con.execute("SELECT * FROM rows WHERE job_id=? ORDER BY idx", (job_id,))]
+
+    groups = {"AFLOU": [], "LAGHOUAT": [], "A_VERIFIER": [], "AUTRE": []}
+    code_col = job["code_col"]
+    for r in all_rows:
+        data = dict(r["data"])
+        nv = _new_values(r, by_code, fix_code)
+        if fix_code and code_col and r["final_code"] and not r["needs_review"]:
+            orig = str(data.get(code_col, "")).strip()
+            newc = r["final_code"]
+            if orig and len(re.sub(r"\D", "", orig)) == 3:
+                newc = newc.lstrip("0") or newc
+            data[code_col] = newc
+        data.update(nv)
+        data["_ADRESSE_LUE"] = r["address"]
+        data["_SUGG_IA"] = f'{r["ai_code"]} ({r["ai_conf"]}%) {r["ai_reason"]}'.strip() if r.get("ai_code") else ""
+        data["_SUGG_GEO"] = r["geo_code"] or ""
+        groups[nv["NV_WILAYA"] if nv["NV_WILAYA"] in groups else "A_VERIFIER"].append(data)
+
+    base = re.sub(r"[^A-Za-z0-9_-]", "_", job["name"])[:40] or "fichier"
+    files = []
+    orig_cols = job["columns"]
+    new_names = [n for n, _ in NEW_FIELDS]
+    xl_cols = orig_cols + [c for c in new_names if c not in orig_cols] + ["_ADRESSE_LUE", "_SUGG_IA", "_SUGG_GEO"]
+    text_cols = set(new_names) | ({code_col} if code_col else set())
+
+    if "dbf" in fmt and job["fields"]:
+        fields = list(job["fields"])
+        existing = {f["name"].upper() for f in fields}
+        for n, L in NEW_FIELDS:
+            if n not in existing:
+                fields.append({"name": n, "type": "N" if n == "CONFIANCE" else "C", "length": L, "decimal": 0})
+        for g, rs in groups.items():
+            if not rs:
+                continue
+            p = outdir / f"{base}_{g}.dbf"
+            write_dbf(p, fields, rs, encoding=job["encoding"], language_driver=job.get("language_driver") or 0)
+            files.append(p.name)
+
+    if "xlsx" in fmt:
+        for g, rs in groups.items():
+            if not rs:
+                continue
+            p = outdir / f"{base}_{g}.xlsx"
+            write_excel(p, [(g, xl_cols, rs, text_cols)])
+            files.append(p.name)
+
+    # summary workbook
+    summ = job_summary(job)
+    sum_rows = []
+    for g in ("AFLOU", "LAGHOUAT", "A_VERIFIER", "AUTRE"):
+        sum_rows.append({"Rubrique": f"Wilaya {g}", "Nombre": len(groups[g])})
+    for st, n in sorted(summ["status"].items()):
+        sum_rows.append({"Rubrique": f"Statut {st}", "Nombre": n})
+    for c in summ["communes"]:
+        cc = by_code.get(c["code"], {})
+        sum_rows.append({"Rubrique": f'Commune {c["code"]} {cc.get("name_fr", "")} ({cc.get("wilaya", "")})',
+                         "Nombre": c["n"]})
+    rp = outdir / f"{base}_RAPPORT.xlsx"
+    write_excel(rp, [("Résumé", ["Rubrique", "Nombre"], sum_rows, set())] +
+                [(g, xl_cols, groups[g], text_cols) for g in ("AFLOU", "LAGHOUAT", "A_VERIFIER", "AUTRE") if groups[g]])
+    files.append(rp.name)
+
+    zp = outdir / f"{base}_TOUT.zip"
+    with zipfile.ZipFile(zp, "w", zipfile.ZIP_DEFLATED) as z:
+        for f in files:
+            z.write(outdir / f, f)
+    files.append(zp.name)
+    return {"files": files, "counts": {g: len(v) for g, v in groups.items()}}
+
+
+@app.get("/api/download/{job_id}/{name}")
+def download(job_id: int, name: str):
+    p = (EXPORTS / str(job_id) / Path(name).name)
+    if not p.exists():
+        raise HTTPException(404, "Fichier introuvable — relancez l'export.")
+    return FileResponse(p, filename=p.name)
+
+
+# ------------------------------------------------------------------ static UI
+app.mount("/", StaticFiles(directory=BASE / "static", html=True), name="static")
+
+
+@app.exception_handler(Exception)
+async def all_errors(request, exc):  # noqa: ARG001
+    traceback.print_exc()
+    return JSONResponse({"detail": str(exc)}, status_code=500)
