@@ -69,7 +69,9 @@ class Matcher:
             return "", "vide"
         if n in self.code_index:
             return self.code_index[n], "ok"
-        if len(n) == 4 and not n.startswith("03"):
+        # another wilaya only if it looks like a real commune code: wilaya 01-69, commune 01-99
+        # (0000, 0300, 1700, 9999… are placeholders / typing errors, not another wilaya)
+        if len(n) == 4 and n[:2] not in ("03", "59") and 1 <= int(n[:2]) <= 69 and n[2:] != "00":
             return "", "hors"
         return "", "invalide"
 
