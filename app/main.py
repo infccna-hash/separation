@@ -54,7 +54,7 @@ def start_task(job_id, kind, fn, *args):
 
 # ------------------------------------------------------------------ guessing columns
 CODE_NAME = re.compile(r"(code|cod|cde).*(com|cne)|^(com|cne|commune|code_?c|codcom|cod_com|c_com)", re.I)
-HINT_NAME = re.compile(r"bureau|poste|payeur|agence|agency|ccp|banque|bank|guichet|centre_?pai|bp_|^bp$|مكتب|بريد", re.I)
+HINT_NAME = re.compile(r"bureau|poste|code_?post|postal|payeur|agence|agency|ccp|banque|bank|guichet|centre_?pai|bp_|^bp$|مكتب|بريد", re.I)
 ADDR_NAME = re.compile(r"adr|addr|adress|address|domic|resid|lieu|عنوان|سكن|commune|localit|ville|quartier", re.I)
 
 
@@ -79,7 +79,16 @@ def guess_columns(columns, rows, m: Matcher):
     addr = sorted(((s, c) for c, s in addr_scores.items()
                    if c != code_col and s >= 0.35 and not HINT_NAME.search(c)), reverse=True)
     addr_cols = [c for _, c in addr[:3]]
-    hint_cols = [c for c in columns if c not in (code_col, *addr_cols) and HINT_NAME.search(c)][:3]
+    hint_cols = []
+    for c in columns:
+        if c in (code_col, *addr_cols) or not HINT_NAME.search(c):
+            continue
+        vals = {str(r.get(c, "")).strip() for r in sample}
+        vals.discard("")
+        dec = sum(1 for v in vals if re.fullmatch(r"-?\d+[.,]\d{2}", v))   # amounts (salaries…) are not hints
+        if 1 < len(vals) <= 200 and dec < len(vals) / 2:
+            hint_cols.append(c)
+    hint_cols = hint_cols[:3]
     id_col = ""
     for col in columns:
         if re.search(r"^(id|num|matric|n_?pens|npens|nss|dossier|ident|code_?pens)", col, re.I) and col != code_col:
