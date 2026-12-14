@@ -33,6 +33,21 @@ How verification is shared:
 - "Je ne sais pas" passes a record without blocking it for colleagues; each verifier can undo their own decisions.
 - Every decision is logged (who, when, before/after) and exported in column `VERIF_PAR`. The *Équipe* tab shows progress per verifier.
 
+### Statistics and quality control (*Statistiques* tab)
+
+Quality is measured without an answer key, by **blind double-check**: a share of each verifier's decisions
+(10 % by default, set per file) is served again to a *different* verifier, who does not see the first answer.
+
+- Same wilaya → both decisions count as confirmed.
+- Different wilaya → the record goes to the administrator (*Vérification → Désaccords*); the arbitration
+  decides who was right.
+
+Per verifier the page shows: **quality** (confirmed decisions ÷ checked decisions, either role, shown from 5
+checks with its sample size), decisions (+ grouped), checks done, median time per record and share under 3 s,
+skips, undos, decisions later corrected by an admin, arbitrations won/lost, agreement with the address / AI /
+hint, activity per day, and plain-language alerts (low quality, losing arbitrations, too fast, often corrected,
+often contradicting the address). Disagreements never return to the verifiers' queue.
+
 ### Install with Docker (recommended)
 
 ```

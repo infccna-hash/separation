@@ -35,6 +35,7 @@ function showTab(name) {
   if (name === "referentiel") renderRef();
   if (name === "parametres") loadSettings();
   if (name === "equipe") loadTeam();
+  if (name === "stats") loadStats();
   location.hash = name;
 }
 $$(".tabs button").forEach((b) => b.addEventListener("click", () => showTab(b.dataset.tab)));
@@ -490,6 +491,7 @@ $("#btnTestG").addEventListener("click", testConn("google", "#gTest"));
     if (S.server) {
       if (S.me.role !== "admin") { location.href = "/verifier.html"; return; }
       $("#tabEquipe").classList.remove("hidden");
+      $("#tabStats").classList.remove("hidden");
       $("#whoami").classList.remove("hidden");
       $("#whoami").innerHTML = `${esc(S.me.display || S.me.username)} · <a href="#" id="logoutA">Déconnexion</a>`;
       $("#logoutA").addEventListener("click", async (e) => { e.preventDefault(); await fetch("/api/logout", { method: "POST" }); location.href = "/login.html"; });
@@ -556,4 +558,69 @@ $("#btnAddUser").addEventListener("click", safe(async () => {
     communes: $$("#nuCommunes input:checked").map((i) => i.value) } });
   ["#nuUser", "#nuName", "#nuPass"].forEach((s) => ($(s).value = ""));
   toast("Compte créé"); loadTeam();
+}));
+
+/* ---------------------------------------------------------------- statistics */
+const pctCell = (v, n, good = 98, warn = 95) => {
+  if (v === null || v === undefined) return '<span class="muted">—</span>';
+  const cls = v >= good ? "AFLOU" : v < warn ? "rev" : "st";
+  return `<span class="b ${cls}">${v} %</span>${n !== undefined ? ` <span class="muted small">(${n})</span>` : ""}`;
+};
+const loadStats = safe(async () => {
+  const jobs = await api("/api/jobs");
+  const sel = $("#stJob");
+  const cur = sel.value || (S.job ? String(S.job.id) : "0");
+  sel.innerHTML = `<option value="0">Tous les fichiers</option>` + jobs.map((j) => `<option value="${j.id}">${esc(j.filename)}</option>`).join("");
+  sel.value = jobs.some((j) => String(j.id) === cur) ? cur : "0";
+  const jid = +sel.value;
+  const d = await api(`/api/stats/users?job_id=${jid}`);
+  const t = d.team;
+  $("#stQc").disabled = !jid;
+  if (jid && t.qc_rate !== null) $("#stQc").value = String([0, 0.05, 0.1, 0.2, 0.3].reduce((a, b) => Math.abs(b - t.qc_rate) < Math.abs(a - t.qc_rate) ? b : a));
+  $("#stKpis").innerHTML = `
+    <div class="kpi"><div class="n">${fmt(t.decisions)}</div><div class="l">décisions de l'équipe · ${t.users_active} personne${t.users_active > 1 ? "s" : ""}</div></div>
+    <div class="kpi"><div class="n">${fmt(t.checks)}</div><div class="l">contrôles en aveugle · ${fmt(t.pending_checks)} en attente</div></div>
+    <div class="kpi AFLOU"><div class="n">${t.qc_pct ?? "—"}${t.qc_pct !== null ? " %" : ""}</div><div class="l">accord entre collègues au contrôle</div></div>
+    <div class="kpi A_VERIFIER"><div class="n">${fmt(t.open_disagreements)}</div><div class="l">désaccords à arbitrer${t.open_disagreements ? ' · <a href="#" id="goDis">les traiter</a>' : ""}</div></div>`;
+  const g = $("#goDis");
+  if (g) g.addEventListener("click", (e) => { e.preventDefault(); showTab("verif"); $$("#viewSeg button").forEach((b) => b.classList.toggle("on", b.dataset.v === "desaccord")); S.view = "desaccord"; S.page = 1; loadRows(); });
+  const us = d.users;
+  $("#stTable").innerHTML = us.length ? `<thead><tr>
+      <th>Vérificateur</th><th title="Décisions jugées justes sur les décisions contrôlées">Qualité</th><th>Décisions</th><th>Contrôles faits</th>
+      <th>Temps médian</th><th>&lt; 3 s</th><th>Passés</th><th>Annulés</th><th>Corrigé par admin</th><th>Arbitrages</th>
+      <th>Accord adresse</th><th>Accord IA</th><th>Accord indice</th><th>Alertes</th></tr></thead><tbody>` +
+    us.map((x) => `<tr${x.role === "admin" ? ' class="muted"' : ""}>
+      <td><b>${esc(x.display)}</b><div class="who">${esc(x.user)}${x.role === "admin" && x.user !== "admin" ? " · admin" : ""}${x.last ? " · " + esc(x.last.slice(0, 16)) : ""}</div></td>
+      <td>${x.quality !== null ? pctCell(x.quality, x.q_n) : `<span class="muted small">${x.q_n ? `${x.q_n} contrôle${x.q_n > 1 ? "s" : ""}, pas assez` : "pas encore contrôlé"}</span>`}${x.q_wait ? `<div class="who">${x.q_wait} en arbitrage</div>` : ""}</td>
+      <td>${fmt(x.decisions)}${x.grouped ? ` <span class="muted small">+${fmt(x.grouped)} groupées</span>` : ""}</td>
+      <td>${fmt(x.checks_done)}</td>
+      <td>${x.median_secs !== null ? x.median_secs + " s" : "—"}</td>
+      <td>${x.fast_pct === null ? "—" : `<span class="b ${x.fast_pct > 30 ? "rev" : x.fast_pct > 10 ? "st" : "AFLOU"}">${x.fast_pct} %</span>`}</td>
+      <td>${x.skip_pct ?? "—"}${x.skip_pct !== null ? " %" : ""}</td>
+      <td>${x.undo_pct ?? "—"}${x.undo_pct !== null ? " %" : ""}</td>
+      <td>${x.overturned ? `${x.overturned} <span class="muted small">(${x.overturn_pct} %)</span>` : "0"}</td>
+      <td>${x.arb_won || x.arb_lost ? `${x.arb_won} / ${x.arb_lost}` : "—"}</td>
+      <td>${x.coherence.addr.pct ?? "—"}${x.coherence.addr.pct !== null ? ` % <span class="muted small">(${x.coherence.addr.n})</span>` : ""}</td>
+      <td>${x.coherence.ai.pct ?? "—"}${x.coherence.ai.pct !== null ? ` % <span class="muted small">(${x.coherence.ai.n})</span>` : ""}</td>
+      <td>${x.coherence.hint.pct ?? "—"}${x.coherence.hint.pct !== null ? ` % <span class="muted small">(${x.coherence.hint.n})</span>` : ""}</td>
+      <td>${x.flags.length ? x.flags.map((f) => `<div class="b rev" style="white-space:normal;margin:1px 0">${esc(f)}</div>`).join("") : '<span class="muted">—</span>'}</td>
+    </tr>`).join("") + "</tbody>"
+    : `<tbody><tr><td class="muted">Aucune décision pour l'instant.</td></tr></tbody>`;
+  // activity per day: one row per person, one bar per day
+  const days = [...new Set(us.flatMap((x) => x.days.map((d) => d.day)))].sort().slice(-14);
+  const max = Math.max(1, ...us.flatMap((x) => x.days.map((d) => d.n)));
+  $("#stDays").innerHTML = days.length ? `<table class="tbl compact" style="width:auto"><thead><tr><th style="min-width:140px"></th>${days.map((d) => `<th style="text-align:center">${d.slice(8, 10)}/${d.slice(5, 7)}</th>`).join("")}</tr></thead><tbody>` +
+    us.filter((x) => x.days.length).map((x) => `<tr><td>${esc(x.display)}</td>${days.map((day) => {
+      const n = (x.days.find((d) => d.day === day) || {}).n || 0;
+      return `<td style="text-align:center;vertical-align:bottom"><div title="${n}" style="margin:0 auto;width:18px;height:${Math.max(n ? 3 : 0, Math.round(36 * n / max))}px;background:var(--accent);border-radius:3px"></div><div class="small muted">${n || ""}</div></td>`;
+    }).join("")}</tr>`).join("") + "</tbody></table>"
+    : '<p class="muted">Pas encore d\'activité.</p>';
+});
+$("#stJob").addEventListener("change", loadStats);
+$("#stRefresh").addEventListener("click", loadStats);
+$("#stQc").addEventListener("change", safe(async () => {
+  const jid = +$("#stJob").value;
+  if (!jid) return;
+  const r = await api(`/api/jobs/${jid}/qc`, { method: "POST", json: { rate: +$("#stQc").value } });
+  toast(r.rate ? `Contrôle en aveugle : ${Math.round(r.rate * 100)} % des décisions` : "Contrôle en aveugle désactivé");
 }));

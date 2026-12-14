@@ -45,7 +45,21 @@ def init_auth():
         );
         CREATE INDEX IF NOT EXISTS audit_job ON audit(job_id, user);
         CREATE TABLE IF NOT EXISTS skips(job_id INTEGER, idx INTEGER, user TEXT, PRIMARY KEY(job_id, idx, user));
+        CREATE TABLE IF NOT EXISTS qc_checks(
+            id INTEGER PRIMARY KEY AUTOINCREMENT, job_id INTEGER, idx INTEGER,
+            first_user TEXT, first_code TEXT, first_wilaya TEXT,
+            second_user TEXT, second_code TEXT, second_wilaya TEXT,
+            agree_wilaya INTEGER, agree_commune INTEGER, at TEXT DEFAULT CURRENT_TIMESTAMP,
+            arbiter TEXT, arb_code TEXT, arb_wilaya TEXT, arb_at TEXT
+        );
+        CREATE INDEX IF NOT EXISTS qc_job ON qc_checks(job_id, idx);
         """)
+        # quality data on every decision (added after the first server version)
+        have = {r[1] for r in con.execute("PRAGMA table_info(audit)")}
+        for col, typ in (("secs", "REAL"), ("prev_user", "TEXT"), ("sig_code", "TEXT"), ("sig_addr", "TEXT"),
+                         ("sig_ai", "TEXT"), ("sig_hint_w", "TEXT")):
+            if col not in have:
+                con.execute(f"ALTER TABLE audit ADD COLUMN {col} {typ}")
         if SERVER and not con.execute("SELECT 1 FROM users WHERE role='admin' AND active=1").fetchone():
             pw = os.environ.get("SEPARATION_ADMIN_PASSWORD") or secrets.token_urlsafe(10)
             con.execute("INSERT OR IGNORE INTO users(username, display, role, pw) VALUES('admin','Administrateur','admin',?)",
@@ -154,9 +168,12 @@ def save_user(data, user_id=None):
                 con.execute("DELETE FROM sessions WHERE user_id=?", (user_id,))
 
 
-def audit(con, job_id, idx, user, action, code="", wilaya="", prev=None):
+def audit(con, job_id, idx, user, action, code="", wilaya="", prev=None, secs=None):
+    """Log one action. `prev` = the row as it was: its decision and the evidence shown to the user."""
     prev = prev or {}
-    con.execute("INSERT INTO audit(job_id, idx, user, action, code, wilaya, prev_code, prev_wilaya, prev_status)"
-                " VALUES(?,?,?,?,?,?,?,?,?)",
+    sig_addr = prev.get("det_code") if (prev.get("det_score") or 0) >= 55 else ""
+    con.execute("INSERT INTO audit(job_id, idx, user, action, code, wilaya, prev_code, prev_wilaya, prev_status,"
+                " secs, prev_user, sig_code, sig_addr, sig_ai, sig_hint_w) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (job_id, idx, user, action, code, wilaya, prev.get("final_code"), prev.get("final_wilaya"),
-                 prev.get("status")))
+                 prev.get("status"), secs, prev.get("decided_user") or "", prev.get("code_norm") or "",
+                 sig_addr or "", prev.get("ai_code") or "", prev.get("hint_wilaya") or ""))

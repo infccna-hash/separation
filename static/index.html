@@ -32,6 +32,7 @@
   <button data-tab="carte">Carte</button>
   <button data-tab="export">5 · Export</button>
   <span class="grow"></span>
+  <button data-tab="stats" class="hidden" id="tabStats">Statistiques</button>
   <button data-tab="equipe" class="hidden" id="tabEquipe">Équipe</button>
   <button data-tab="referentiel">Référentiel</button>
   <button data-tab="parametres">Paramètres</button>
@@ -169,6 +170,7 @@
         <button data-v="laghouat">Laghouat</button>
         <button data-v="autre">Hors wilaya</button>
         <button data-v="manual">Décidés à la main</button>
+        <button data-v="desaccord">Désaccords</button>
         <button data-v="all">Tout</button>
       </div>
       <select id="fStatus"><option value="">Tous statuts</option></select>
@@ -250,6 +252,40 @@
     </div>
     <div class="actions"><button class="primary" id="btnExport">Générer les fichiers</button></div>
     <div id="exportResult"></div>
+  </div>
+</section>
+
+<!-- ============================================================ STATISTIQUES -->
+<section id="tab-stats" class="tab">
+  <div class="card">
+    <div class="filters">
+      <label>Fichier <select id="stJob"></select></label>
+      <label>Contrôle en aveugle
+        <select id="stQc">
+          <option value="0">désactivé</option><option value="0.05">5 % des décisions</option>
+          <option value="0.1">10 % des décisions</option><option value="0.2">20 % des décisions</option><option value="0.3">30 % des décisions</option>
+        </select></label>
+      <span class="grow"></span>
+      <button id="stRefresh">Actualiser</button>
+    </div>
+    <p class="muted small">Une part des décisions de chaque vérificateur est revérifiée <b>en aveugle</b> par un collègue (il ne voit pas la première réponse). S'ils ne sont pas d'accord sur la wilaya, le dossier vient à l'administrateur (vue « Désaccords ») et l'arbitrage dit qui avait raison.</p>
+  </div>
+  <div class="kpis" id="stKpis"></div>
+  <div class="card">
+    <h2>Par vérificateur</h2>
+    <div class="scroll"><table class="tbl" id="stTable"></table></div>
+    <details class="help"><summary>Comment lire ces chiffres</summary>
+      <ul>
+        <li><b>Qualité</b> : part des décisions contrôlées jugées justes, soit parce qu'un collègue a répondu la même chose sans voir la réponse, soit parce que l'arbitrage lui a donné raison. Compte aussi les contrôles qu'il a faits. Affichée à partir de 5 contrôles ; le nombre entre parenthèses dit sur combien elle repose.</li>
+        <li><b>Arbitrages</b> : désaccords tranchés par l'administrateur, gagnés / perdus.</li>
+        <li><b>Corrigé</b> : décisions de ce vérificateur changées ensuite par un administrateur.</li>
+        <li><b>Temps médian</b> et <b>&lt; 3 s</b> : temps passé sur chaque dossier ; beaucoup de décisions en moins de 3 secondes signalent un travail trop rapide.</li>
+        <li><b>Accord avec l'adresse / l'IA / l'indice</b> : part des choix identiques à ce que l'adresse mentionnait, à la suggestion IA, au bureau de poste. Ce n'est pas une note : un bon vérificateur s'en écarte quand l'indice est faux, mais un écart très fort ou un accord systématique à 100 % méritent un regard.</li>
+      </ul></details>
+  </div>
+  <div class="card">
+    <h2>Activité par jour</h2>
+    <div id="stDays"></div>
   </div>
 </section>
 

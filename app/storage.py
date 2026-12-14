@@ -83,7 +83,9 @@ def init_db():
                                 ("rows", "hint_code", "TEXT"), ("rows", "hint_wilaya", "TEXT"),
                                 ("rows", "claimed_by", "TEXT"), ("rows", "claimed_at", "REAL"),
                                 ("jobs", "hint_cols", "TEXT"), ("jobs", "hint_stats", "TEXT"),
-                                ("jobs", "verify_open", "INTEGER DEFAULT 0")):
+                                ("jobs", "verify_open", "INTEGER DEFAULT 0"),
+                                ("rows", "qc_pending", "INTEGER DEFAULT 0"),
+                                ("jobs", "qc_rate", "REAL DEFAULT 0.1")):
             have = {r[1] for r in con.execute(f"PRAGMA table_info({table})")}
             if col not in have:
                 con.execute(f"ALTER TABLE {table} ADD COLUMN {col} {typ}")

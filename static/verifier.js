@@ -40,6 +40,7 @@ async function loadJobs() {
     return;
   }
   $("#job").innerHTML = jobs.map((j) => `<option value="${j.id}">${esc(j.name)} (${j.remaining} à vérifier)</option>`).join("");
+  V.mineCount = jobs[0].mine;
   $("#job").classList.toggle("hidden", jobs.length < 2);
   V.job = jobs[0].id;
   V.total0 = null;
@@ -57,7 +58,8 @@ async function refill() {
 function setProgress(remaining) {
   if (V.total0 === null || remaining > V.total0) V.total0 = remaining;
   const done = V.total0 - remaining;
-  $("#progText").innerHTML = `<b>${remaining.toLocaleString("fr-FR")}</b> dossier${remaining > 1 ? "s" : ""} à vérifier`;
+  $("#progText").innerHTML = `<b>${remaining.toLocaleString("fr-FR")}</b> dossier${remaining > 1 ? "s" : ""} à vérifier` +
+    (V.mineCount !== undefined ? ` · vous en avez traité <b>${V.mineCount.toLocaleString("fr-FR")}</b>` : "");
   $("#progBar").style.width = V.total0 ? `${(100 * done) / V.total0}%` : "100%";
 }
 function showDone(on) { $("#done").classList.toggle("hidden", !on); $("#rec").classList.toggle("hidden", on); }
@@ -70,6 +72,7 @@ function next() {
 }
 
 function render(r) {
+  V.shownAt = Date.now();
   $("#ident").textContent = r.ident || `ligne ${r.idx + 1}`;
   $("#code").textContent = r.code_raw || "vide";
   $("#status").textContent = { CONFLIT: "Code et adresse ne concordent pas", INCONNU: "Aucune commune reconnue", ADRESSE_SEULE: "Commune incertaine" }[r.status] || r.status;
@@ -105,7 +108,7 @@ function render(r) {
   }
   $("#otherSel").value = "";
   const others = (r.same_count || 1) - 1;
-  $("#sameBox").classList.toggle("hidden", others < 1);
+  $("#sameBox").classList.toggle("hidden", others < 1 || r.qc);
   $("#sameN").textContent = others;
   $("#same").checked = true;
 }
@@ -114,7 +117,8 @@ async function decide(code) {
   if (!V.cur || V.busy) return;
   V.busy = true;
   try {
-    const d = await api(`/api/v/jobs/${V.job}/decide`, { method: "POST", json: { idx: V.cur.idx, code, same_address: $("#same").checked } });
+    const secs = Math.round((Date.now() - (V.shownAt || Date.now())) / 100) / 10;
+    const d = await api(`/api/v/jobs/${V.job}/decide`, { method: "POST", json: { idx: V.cur.idx, code, secs, same_address: !V.cur.qc && $("#same").checked } });
     if (code === "SKIP") toast("Dossier passé");
     else toast(`${d.updated} dossier${d.updated > 1 ? "s" : ""} → ${code === "AUTRE" ? "hors wilaya" : cname(code)}`);
     if (d.updated > 1) V.queue = [];          // grouped decision: refresh the queue
@@ -127,7 +131,7 @@ async function decide(code) {
   loadMine();
 }
 async function updateRemaining() {
-  try { const jobs = await api("/api/v/jobs"); const j = jobs.find((x) => x.id === V.job); if (j) setProgress(j.remaining); } catch {}
+  try { const jobs = await api("/api/v/jobs"); const j = jobs.find((x) => x.id === V.job); if (j) { V.mineCount = j.mine; setProgress(j.remaining); } } catch {}
 }
 
 async function loadMine() {

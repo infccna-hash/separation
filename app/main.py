@@ -1,5 +1,6 @@
 """Séparation Laghouat / Aflou — local web app (FastAPI)."""
 import json
+import random
 import re
 import shutil
 import threading
@@ -415,6 +416,7 @@ FILTERS = {
     "ai": "needs_review=1 AND ai_code<>'' AND ai_code IS NOT NULL",
     "geo": "needs_review=1 AND geo_code<>'' AND geo_code IS NOT NULL",
     "manual": "decided_by IN ('MANUEL','IA','GEO')",
+    "desaccord": "needs_review=1 AND note LIKE 'Désaccord%'",
     "all": "1=1",
 }
 
@@ -482,12 +484,14 @@ def decide(job_id: int, request: Request, payload: dict = Body(...)):
         raise HTTPException(400, "Commune inconnue.")
     with connect() as con:
         for i in idxs:
-            prev = con.execute("SELECT final_code, final_wilaya, status FROM rows WHERE job_id=? AND idx=?",
-                               (job_id, i)).fetchone()
+            prev = con.execute("SELECT * FROM rows WHERE job_id=? AND idx=?", (job_id, i)).fetchone()
             con.execute("UPDATE rows SET final_code=?, final_wilaya=?, decided_by='MANUEL', needs_review=0,"
-                        " confidence=100, note=COALESCE(?, note), decided_user=?, decided_at=CURRENT_TIMESTAMP"
-                        " WHERE job_id=? AND idx=?", (code, wil, note, who(request), job_id, i))
+                        " confidence=100, note=COALESCE(?, note), decided_user=?, decided_at=CURRENT_TIMESTAMP,"
+                        " qc_pending=0 WHERE job_id=? AND idx=?", (code, wil, note, who(request), job_id, i))
             auth.audit(con, job_id, i, who(request), "decide", code, wil, dict(prev) if prev else None)
+            con.execute("UPDATE qc_checks SET arbiter=?, arb_code=?, arb_wilaya=?, arb_at=CURRENT_TIMESTAMP"
+                        " WHERE job_id=? AND idx=? AND agree_wilaya=0 AND arbiter IS NULL",
+                        (who(request), code, wil, job_id, i))
     return {"updated": len(idxs)}
 
 
@@ -930,6 +934,7 @@ def download(job_id: int, name: str):
 
 # ------------------------------------------------------------------ verification by several users
 CLAIM_SECONDS = 600
+NOT_DIS = " AND (note IS NULL OR note NOT LIKE 'Désaccord%')"
 
 
 @app.post("/api/jobs/{job_id}/open")
@@ -945,7 +950,7 @@ def job_progress(job_id: int):
     _job(job_id)
     with connect() as con:
         per = [dict(r) for r in con.execute(
-            "SELECT user, SUM(CASE WHEN action='decide' THEN 1 WHEN action='undo' THEN -1 ELSE 0 END) n,"
+            "SELECT user, SUM(CASE WHEN action IN ('decide','decide_same','qc') THEN 1 WHEN action='undo' THEN -1 ELSE 0 END) n,"
             " MAX(at) last FROM audit WHERE job_id=? GROUP BY user ORDER BY n DESC", (job_id,))]
         left = con.execute("SELECT COUNT(*) FROM rows WHERE job_id=? AND needs_review=1", (job_id,)).fetchone()[0]
     return {"per_user": per, "remaining": left}
@@ -974,9 +979,9 @@ def v_jobs(request: Request):
     out = []
     with connect() as con:
         for j in con.execute("SELECT id, name, row_count FROM jobs WHERE verify_open=1 ORDER BY id DESC"):
-            left = con.execute(f"SELECT COUNT(*) FROM rows WHERE job_id=? AND needs_review=1{sc}",
+            left = con.execute(f"SELECT COUNT(*) FROM rows WHERE job_id=? AND needs_review=1{sc}{NOT_DIS}",
                                [j["id"], *args]).fetchone()[0]
-            mine = con.execute("SELECT COALESCE(SUM(CASE WHEN action='decide' THEN 1 WHEN action='undo' THEN -1"
+            mine = con.execute("SELECT COALESCE(SUM(CASE WHEN action IN ('decide','decide_same','qc') THEN 1 WHEN action='undo' THEN -1"
                                " ELSE 0 END),0) FROM audit WHERE job_id=? AND user=?",
                                (j["id"], user["username"])).fetchone()[0]
             out.append({"id": j["id"], "name": j["name"], "remaining": left, "mine": mine})
@@ -992,6 +997,7 @@ def _v_item(r, id_col):
         "hint_code": d.get("hint_code") or "", "hint_wilaya": d.get("hint_wilaya") or "",
         "ai_code": d["ai_code"], "ai_conf": d["ai_conf"], "ai_reason": d["ai_reason"],
         "geo_code": d["geo_code"], "geo_label": d["geo_label"], "same_count": d.get("same_count") or 1,
+        "qc": bool(d.get("qc_pending")) and not d.get("needs_review"),
     }
 
 
@@ -1009,16 +1015,27 @@ def v_next(job_id: int, request: Request, n: int = 5):
         # release my old claims, then claim the next records nobody else is looking at
         con.execute("UPDATE rows SET claimed_by=NULL WHERE job_id=? AND claimed_by=?", (job_id, me))
         rs = con.execute(
-            f"SELECT *, {grp} AS same_count FROM rows WHERE job_id=? AND needs_review=1{sc}"
+            f"SELECT *, {grp} AS same_count FROM rows WHERE job_id=? AND needs_review=1{sc}{NOT_DIS}"
             " AND (claimed_by IS NULL OR claimed_at<?)"
             " AND idx NOT IN (SELECT idx FROM skips WHERE job_id=? AND user=?)"
             f" ORDER BY {grp} DESC, addr_norm, idx LIMIT ?",
             [job_id, *args, now - CLAIM_SECONDS, job_id, me, n]).fetchall()
-        for r in rs:
+        # blind double-check: decisions of colleagues drawn for control, never shown with their answer
+        qc = con.execute(
+            f"SELECT *, 1 AS same_count FROM rows WHERE job_id=? AND qc_pending=1 AND decided_user<>? AND decided_user<>''{sc}"
+            " AND (claimed_by IS NULL OR claimed_at<?)"
+            " AND idx NOT IN (SELECT idx FROM skips WHERE job_id=? AND user=?)"
+            " ORDER BY decided_at LIMIT ?",
+            [job_id, me, *args, now - CLAIM_SECONDS, job_id, me, max(1, n // 4) if rs else n]).fetchall()
+        items = [dict(r) for r in rs]
+        for k, q in enumerate(qc):                      # spread them through the batch
+            items.insert(min(len(items), 2 + k * 3), dict(q))
+        items = items[:n] if rs else items
+        for r in items:
             con.execute("UPDATE rows SET claimed_by=?, claimed_at=? WHERE job_id=? AND idx=?", (me, now, job_id, r["idx"]))
-        left = con.execute(f"SELECT COUNT(*) FROM rows WHERE job_id=? AND needs_review=1{sc}",
+        left = con.execute(f"SELECT COUNT(*) FROM rows WHERE job_id=? AND needs_review=1{sc}{NOT_DIS}",
                            [job_id, *args]).fetchone()[0]
-    return {"items": [_v_item(r, job.get("id_col")) for r in rs], "remaining": left}
+    return {"items": [_v_item(r, job.get("id_col")) for r in items], "remaining": left}
 
 
 @app.post("/api/v/jobs/{job_id}/decide")
@@ -1032,10 +1049,14 @@ def v_decide(job_id: int, request: Request, payload: dict = Body(...)):
     ref = load_reference()
     wil_of = {c["code"]: c["wilaya"] for c in ref["communes"]}
     with connect() as con:
-        r = con.execute(f"SELECT * FROM rows WHERE job_id=? AND idx=? AND needs_review=1{sc}",
-                        [job_id, idx, *args]).fetchone()
+        r = con.execute(f"SELECT * FROM rows WHERE job_id=? AND idx=? AND ((needs_review=1{NOT_DIS}) OR"
+                        f" (qc_pending=1 AND decided_user<>? AND decided_user<>'')){sc}",
+                        [job_id, idx, me, *args]).fetchone()
         if not r:
             raise HTTPException(409, "Ce dossier a déjà été traité.")
+        secs = payload.get("secs")
+        secs = round(min(float(secs), 600.0), 1) if isinstance(secs, (int, float)) and secs > 0 else None
+        is_qc = bool(r["qc_pending"]) and not r["needs_review"]
         if code == "SKIP":
             con.execute("INSERT OR IGNORE INTO skips(job_id, idx, user) VALUES(?,?,?)", (job_id, idx, me))
             con.execute("UPDATE rows SET claimed_by=NULL WHERE job_id=? AND idx=?", (job_id, idx))
@@ -1047,17 +1068,36 @@ def v_decide(job_id: int, request: Request, payload: dict = Body(...)):
             fc, fw = code, wil_of[code]
         else:
             raise HTTPException(400, "Commune inconnue.")
+        if is_qc:
+            agree_w = int(fw == r["final_wilaya"])
+            agree_c = int(fw == r["final_wilaya"] and fc == r["final_code"])
+            con.execute("INSERT INTO qc_checks(job_id, idx, first_user, first_code, first_wilaya, second_user,"
+                        " second_code, second_wilaya, agree_wilaya, agree_commune) VALUES(?,?,?,?,?,?,?,?,?,?)",
+                        (job_id, idx, r["decided_user"], r["final_code"], r["final_wilaya"], me, fc, fw, agree_w, agree_c))
+            auth.audit(con, job_id, idx, me, "qc", fc, fw, dict(r), secs)
+            if agree_w:
+                con.execute("UPDATE rows SET qc_pending=0, claimed_by=NULL WHERE job_id=? AND idx=?", (job_id, idx))
+            else:
+                # two verifiers disagree on the wilaya: the administrator settles it
+                first = r["final_code"] or r["final_wilaya"]
+                con.execute("UPDATE rows SET qc_pending=0, claimed_by=NULL, needs_review=1, decided_by='AUTO',"
+                            " note=? WHERE job_id=? AND idx=?",
+                            (f"Désaccord : {r['decided_user']} → {first} / {me} → {fc or fw}", job_id, idx))
+            return {"updated": 1}
+        qc_rate = float(get_job(job_id).get("qc_rate") or 0)
         targets = [r]
         if payload.get("same_address") and r["addr_norm"]:
             targets += con.execute(
-                f"SELECT * FROM rows WHERE job_id=? AND needs_review=1 AND addr_norm=? AND idx<>?{sc}"
+                f"SELECT * FROM rows WHERE job_id=? AND needs_review=1 AND addr_norm=? AND idx<>?{sc}{NOT_DIS}"
                 " AND (claimed_by IS NULL OR claimed_by=? OR claimed_at<?)",
                 [job_id, r["addr_norm"], idx, *args, me, time.time() - CLAIM_SECONDS]).fetchall()
-        for t in targets:
+        for k, t in enumerate(targets):
+            control = 1 if (k == 0 and random.random() < qc_rate) else 0
             con.execute("UPDATE rows SET final_code=?, final_wilaya=?, decided_by='MANUEL', needs_review=0,"
-                        " confidence=100, decided_user=?, decided_at=CURRENT_TIMESTAMP, claimed_by=NULL"
-                        " WHERE job_id=? AND idx=?", (fc, fw, me, job_id, t["idx"]))
-            auth.audit(con, job_id, t["idx"], me, "decide", fc, fw, dict(t))
+                        " confidence=100, decided_user=?, decided_at=CURRENT_TIMESTAMP, claimed_by=NULL, qc_pending=?"
+                        " WHERE job_id=? AND idx=?", (fc, fw, me, control, job_id, t["idx"]))
+            auth.audit(con, job_id, t["idx"], me, "decide" if k == 0 else "decide_same", fc, fw, dict(t),
+                       secs if k == 0 else None)
     return {"updated": len(targets)}
 
 
@@ -1090,11 +1130,157 @@ def v_undo(job_id: int, request: Request, payload: dict = Body(...)):
             raise HTTPException(409, "Vous ne pouvez annuler que vos propres décisions.")
         a = con.execute("SELECT * FROM audit WHERE job_id=? AND idx=? AND user=? AND action='decide' ORDER BY id DESC LIMIT 1",
                         (job_id, idx, me)).fetchone()
-        con.execute("UPDATE rows SET final_code=?, final_wilaya=?, decided_by='AUTO', needs_review=1, decided_user=''"
-                    " WHERE job_id=? AND idx=?",
+        con.execute("UPDATE rows SET final_code=?, final_wilaya=?, decided_by='AUTO', needs_review=1, decided_user='',"
+                    " qc_pending=0 WHERE job_id=? AND idx=?",
                     ((a["prev_code"] if a else "") or "", (a["prev_wilaya"] if a else "") or "", job_id, idx))
         auth.audit(con, job_id, idx, me, "undo")
     return {"ok": True}
+
+
+# ------------------------------------------------------------------ statistics per verifier
+@app.post("/api/jobs/{job_id}/qc")
+def job_qc(job_id: int, payload: dict = Body(...)):
+    _job(job_id)
+    rate = max(0.0, min(0.5, float(payload.get("rate", 0.1))))
+    with connect() as con:
+        con.execute("UPDATE jobs SET qc_rate=? WHERE id=?", (rate, job_id))
+    return {"rate": rate}
+
+
+def _median(xs):
+    xs = sorted(xs)
+    if not xs:
+        return None
+    m = len(xs) // 2
+    return xs[m] if len(xs) % 2 else round((xs[m - 1] + xs[m]) / 2, 1)
+
+
+def _pct(a, b):
+    return round(100 * a / b, 1) if b else None
+
+
+@app.get("/api/stats/users")
+def stats_users(job_id: int = 0):
+    where, args = ("WHERE job_id=?", [job_id]) if job_id else ("", [])
+    with connect() as con:
+        users = {u["username"]: dict(u) for u in con.execute("SELECT username, display, role, active FROM users")}
+        admins = {u for u, x in users.items() if x["role"] == "admin"} | {"local"}
+        acts = [dict(r) for r in con.execute(f"SELECT * FROM audit {where} ORDER BY id", args)]
+        qcs = [dict(r) for r in con.execute(f"SELECT * FROM qc_checks {where}", args)]
+        open_dis = con.execute(f"SELECT COUNT(*) FROM rows WHERE needs_review=1 AND note LIKE 'Désaccord%'"
+                               + (" AND job_id=?" if job_id else ""), args).fetchone()[0]
+        pending_qc = con.execute("SELECT COUNT(*) FROM rows WHERE qc_pending=1" + (" AND job_id=?" if job_id else ""),
+                                 args).fetchone()[0]
+        qc_rate = (get_job(job_id) or {}).get("qc_rate") if job_id else None
+
+    per = {}
+
+    def u(name):
+        return per.setdefault(name, {
+            "user": name, "display": users.get(name, {}).get("display") or name,
+            "role": users.get(name, {}).get("role", "admin" if name == "local" else "verif"),
+            "decisions": 0, "grouped": 0, "checks_done": 0, "skips": 0, "undos": 0, "hors": 0,
+            "_secs": [], "_coh": {"code": [0, 0], "addr": [0, 0], "ai": [0, 0], "hint": [0, 0]},
+            "days": {}, "overturned": 0, "last": None,
+        })
+
+    for a in acts:
+        x = u(a["user"])
+        act = a["action"]
+        day = (a["at"] or "")[:10]
+        x["last"] = a["at"]
+        if act in ("decide", "decide_same", "qc"):
+            x["days"][day] = x["days"].get(day, 0) + 1
+        if act == "decide":
+            x["decisions"] += 1
+            if a["wilaya"] == "AUTRE":
+                x["hors"] += 1
+            # coherence with the evidence shown on screen
+            for key, sig, cmp in (("code", a["sig_code"], a["code"]), ("addr", a["sig_addr"], a["code"]),
+                                  ("ai", a["sig_ai"], a["code"]), ("hint", a["sig_hint_w"], a["wilaya"])):
+                if sig:
+                    x["_coh"][key][1] += 1
+                    x["_coh"][key][0] += int(sig == cmp)
+            # an administrator changed a decision this user had made
+            if a["user"] in admins and a["prev_user"] and a["prev_user"] != a["user"] and \
+                    (a["code"], a["wilaya"]) != (a["prev_code"], a["prev_wilaya"]):
+                u(a["prev_user"])["overturned"] += 1
+        elif act == "decide_same":
+            x["grouped"] += 1
+        elif act == "qc":
+            x["checks_done"] += 1
+        elif act == "skip":
+            x["skips"] += 1
+        elif act == "undo":
+            x["undos"] += 1
+            x["decisions"] -= 1
+        if act in ("decide", "qc") and a["secs"]:
+            x["_secs"].append(a["secs"])
+
+    # blind double-check: was this user's decision confirmed by a colleague, and who did the arbiter side with?
+    for q in qcs:
+        f = u(q["first_user"])
+        sc = u(q["second_user"])
+        f["qc_n"] = f.get("qc_n", 0) + 1
+        f["qc_agree"] = f.get("qc_agree", 0) + q["agree_wilaya"]
+        f["qc_agree_c"] = f.get("qc_agree_c", 0) + q["agree_commune"]
+        for who_, w in ((f, q["first_wilaya"]), (sc, q["second_wilaya"])):
+            if q["agree_wilaya"]:
+                who_["q_ok"] = who_.get("q_ok", 0) + 1          # two people independently agree
+            elif q["arb_wilaya"]:
+                good = w == q["arb_wilaya"]
+                who_["arb_won" if good else "arb_lost"] = who_.get("arb_won" if good else "arb_lost", 0) + 1
+                who_["q_ok" if good else "q_bad"] = who_.get("q_ok" if good else "q_bad", 0) + 1
+            else:
+                who_["q_wait"] = who_.get("q_wait", 0) + 1      # disagreement not arbitrated yet
+
+    out = []
+    for x in per.values():
+        if x["role"] == "admin" and not x["decisions"] and not x["checks_done"]:
+            continue
+        secs = x.pop("_secs")
+        coh = x.pop("_coh")
+        n_main = max(1, x["decisions"] + x["undos"])
+        x["median_secs"] = _median(secs)
+        x["fast_pct"] = _pct(sum(1 for t in secs if t < 3), len(secs))
+        x["coherence"] = {k: {"pct": _pct(a, b), "n": b} for k, (a, b) in coh.items()}
+        x["skip_pct"] = _pct(x["skips"], n_main + x["skips"])
+        x["undo_pct"] = _pct(x["undos"], n_main)
+        x["qc_n"] = x.get("qc_n", 0)
+        x["qc_pct"] = _pct(x.get("qc_agree", 0), x["qc_n"])
+        x["qc_commune_pct"] = _pct(x.get("qc_agree_c", 0), x["qc_n"])
+        x["arb_won"], x["arb_lost"] = x.get("arb_won", 0), x.get("arb_lost", 0)
+        q_ok, q_bad = x.pop("q_ok", 0), x.pop("q_bad", 0)
+        x["q_n"], x["q_wait"] = q_ok + q_bad, x.pop("q_wait", 0)
+        x["quality"] = _pct(q_ok, q_ok + q_bad) if q_ok + q_bad >= 5 else None
+        x["overturn_pct"] = _pct(x["overturned"], x["decisions"])
+        x["days"] = [{"day": d, "n": n} for d, n in sorted(x["days"].items())]
+        # simple, explainable flags
+        flags = []
+        if x["quality"] is not None and x["quality"] < 95:
+            flags.append(f"qualité {x['quality']} % sur {x['q_n']} décisions contrôlées")
+        if x["arb_lost"] >= 3 and x["arb_lost"] > x["arb_won"]:
+            flags.append("perd souvent les arbitrages")
+        if x["fast_pct"] is not None and len(secs) >= 20 and x["fast_pct"] > 30:
+            flags.append(f"décisions très rapides ({x['fast_pct']} % < 3 s)")
+        if x["overturn_pct"] and x["decisions"] >= 20 and x["overturn_pct"] > 5:
+            flags.append(f"souvent corrigé ({x['overturn_pct']} %)")
+        ca = x["coherence"]["addr"]
+        if ca["n"] >= 20 and ca["pct"] is not None and ca["pct"] < 50:
+            flags.append(f"contredit souvent l'adresse ({ca['pct']} % d'accord)")
+        x["flags"] = flags
+        out.append(x)
+    out.sort(key=lambda x: -(x["decisions"] + x["grouped"] + x["checks_done"]))
+    tot_q = sum(x["qc_n"] for x in out)
+    return {
+        "users": out,
+        "team": {
+            "decisions": sum(x["decisions"] + x["grouped"] for x in out),
+            "checks": len(qcs), "qc_pct": _pct(sum(q["agree_wilaya"] for q in qcs), len(qcs)),
+            "open_disagreements": open_dis, "pending_checks": pending_qc, "qc_rate": qc_rate,
+            "users_active": sum(1 for x in out if x["decisions"] or x["checks_done"]),
+        },
+    }
 
 
 # ------------------------------------------------------------------ static UI
