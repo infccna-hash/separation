@@ -36,7 +36,7 @@ ROW_COLS = [
     "code_norm", "code_kind", "det_code", "det_method", "det_score", "det_candidates", "det_keyword",
     "status", "final_code", "final_wilaya", "confidence", "needs_review", "decided_by",
     "ai_code", "ai_conf", "ai_reason", "geo_lat", "geo_lng", "geo_code", "geo_label", "geo_dist", "note",
-    "addr_norm", "hint_info",
+    "addr_norm", "hint_info", "decided_user", "hint_code", "hint_wilaya",
 ]
 
 
@@ -79,7 +79,11 @@ def init_db():
         """)
         # migrations for databases created by earlier versions
         for table, col, typ in (("rows", "addr_norm", "TEXT"), ("rows", "hint_info", "TEXT"),
-                                ("jobs", "hint_cols", "TEXT"), ("jobs", "hint_stats", "TEXT")):
+                                ("rows", "decided_user", "TEXT"), ("rows", "decided_at", "TEXT"),
+                                ("rows", "hint_code", "TEXT"), ("rows", "hint_wilaya", "TEXT"),
+                                ("rows", "claimed_by", "TEXT"), ("rows", "claimed_at", "REAL"),
+                                ("jobs", "hint_cols", "TEXT"), ("jobs", "hint_stats", "TEXT"),
+                                ("jobs", "verify_open", "INTEGER DEFAULT 0")):
             have = {r[1] for r in con.execute(f"PRAGMA table_info({table})")}
             if col not in have:
                 con.execute(f"ALTER TABLE {table} ADD COLUMN {col} {typ}")

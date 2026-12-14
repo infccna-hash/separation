@@ -3,16 +3,17 @@ import json
 import re
 import shutil
 import threading
+import time
 import traceback
 import zipfile
 from datetime import datetime
 from pathlib import Path
 
-from fastapi import Body, FastAPI, File, Form, HTTPException, UploadFile
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi import Body, FastAPI, File, Form, HTTPException, Request, UploadFile
+from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 
-from . import ai_deepseek, geo_google
+from . import ai_deepseek, auth, geo_google
 from .io_files import read_table, write_dbf, write_excel
 from .matcher import (CODE_SEUL, CONFIRME, CONFLIT, HORS_WILAYA, INCONNU, MEME_WILAYA, ADRESSE_SEULE, Matcher,
                       apply_hints, frequent_unknown_terms, hint_value, learn_hints, learn_terms)
@@ -21,8 +22,90 @@ from .reference_default import AFLOU, LAGHOUAT, default_reference
 from .storage import (BASE, EXPORTS, ROW_COLS, UPLOADS, connect, get_job, init_db, list_keywords, load_reference,
                       load_settings, row_to_dict, save_reference, save_settings)
 
-app = FastAPI(title="Séparation Laghouat / Aflou")
+app = FastAPI(title="Séparation Laghouat / Aflou", docs_url=None, redoc_url=None, openapi_url=None)
 init_db()
+auth.init_auth()
+
+# what a verifier may call; everything else under /api is admin-only
+VERIF_OK = (("GET", "/api/me"), ("POST", "/api/logout"), ("GET", "/api/reference"))
+
+
+@app.middleware("http")
+async def access_control(request: Request, call_next):
+    path = request.url.path
+    request.state.user = auth.LOCAL_ADMIN
+    if auth.SERVER and path.startswith("/api/") and path != "/api/login":
+        user = auth.user_from_token(request.cookies.get(auth.COOKIE))
+        if not user:
+            return JSONResponse({"detail": "Connexion requise."}, status_code=401)
+        if user["role"] != "admin":
+            ok = path.startswith("/api/v/") or (request.method, path) in VERIF_OK
+            if not ok:
+                return JSONResponse({"detail": "Accès réservé à l'administrateur."}, status_code=403)
+        request.state.user = user
+    resp = await call_next(request)
+    resp.headers["X-Frame-Options"] = "DENY"
+    resp.headers["X-Content-Type-Options"] = "nosniff"
+    resp.headers["Referrer-Policy"] = "same-origin"
+    return resp
+
+
+def who(request):
+    return request.state.user["username"]
+
+
+# ------------------------------------------------------------------ accounts
+@app.post("/api/login")
+def api_login(request: Request, payload: dict = Body(...)):
+    if not auth.SERVER:
+        return {"ok": True, "user": auth.LOCAL_ADMIN}
+    ip = request.client.host if request.client else "?"
+    token, err = auth.login(payload.get("username", ""), payload.get("password", ""), ip)
+    if not token:
+        raise HTTPException(401, err)
+    user = auth.user_from_token(token)
+    resp = JSONResponse({"ok": True, "user": user})
+    resp.set_cookie(auth.COOKIE, token, httponly=True, samesite="strict", secure=auth.HTTPS,
+                    max_age=int(auth.SESSION_HOURS * 3600))
+    return resp
+
+
+@app.post("/api/logout")
+def api_logout(request: Request):
+    auth.logout(request.cookies.get(auth.COOKIE))
+    resp = JSONResponse({"ok": True})
+    resp.delete_cookie(auth.COOKIE)
+    return resp
+
+
+@app.get("/api/me")
+def api_me(request: Request):
+    return {"user": request.state.user, "server": auth.SERVER}
+
+
+@app.get("/api/users")
+def users_list():
+    return auth.list_users()
+
+
+@app.post("/api/users")
+def users_create(payload: dict = Body(...)):
+    try:
+        auth.save_user(payload)
+    except Exception as e:  # noqa: BLE001
+        raise HTTPException(400, str(e).replace("UNIQUE constraint failed: users.username", "Identifiant déjà utilisé."))
+    return {"ok": True}
+
+
+@app.put("/api/users/{uid}")
+def users_update(uid: int, request: Request, payload: dict = Body(...)):
+    if uid == request.state.user.get("id") and (payload.get("role") != "admin" or not payload.get("active", True)):
+        raise HTTPException(400, "Vous ne pouvez pas retirer vos propres droits d'administrateur.")
+    try:
+        auth.save_user(payload, uid)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    return {"ok": True}
 
 TASKS = {}          # job_id -> progress dict
 _task_lock = threading.Lock()
@@ -242,6 +325,7 @@ def run_analysis(job_id, prog, code_col, addr_cols, id_col, hint_cols):
         code_raw = str(r.get(code_col, "")).strip() if code_col else ""
         c = m.classify(code_raw, addr)
         c.update(idx=i, row=r, code_raw=code_raw, address=addr, addr_norm=norm_phrase(addr), hint_info="",
+                 hint_code="", hint_wilaya="",
                  hints={h: hint_value(r.get(h, "")) for h in hint_cols})
         recs.append(c)
         if i % 2000 == 0:
@@ -258,7 +342,7 @@ def run_analysis(job_id, prog, code_col, addr_cols, id_col, hint_cols):
     with connect() as con:
         kept = {r["idx"]: dict(r) for r in con.execute(
             "SELECT idx, final_code, final_wilaya, decided_by, ai_code, ai_conf, ai_reason, geo_lat, geo_lng,"
-            " geo_code, geo_label, geo_dist, note FROM rows WHERE job_id=?", (job_id,))}
+            " geo_code, geo_label, geo_dist, note, decided_user FROM rows WHERE job_id=?", (job_id,))}
         con.execute("DELETE FROM rows WHERE job_id=?", (job_id,))
         batch = []
         for c in recs:
@@ -273,7 +357,8 @@ def run_analysis(job_id, prog, code_col, addr_cols, id_col, hint_cols):
                 "confidence": c["confidence"], "needs_review": int(c["needs_review"]), "decided_by": "AUTO",
                 "ai_code": "", "ai_conf": None, "ai_reason": "", "geo_lat": None, "geo_lng": None,
                 "geo_code": "", "geo_label": "", "geo_dist": None, "note": "",
-                "addr_norm": c["addr_norm"], "hint_info": c["hint_info"],
+                "addr_norm": c["addr_norm"], "hint_info": c["hint_info"], "decided_user": "",
+                "hint_code": c["hint_code"], "hint_wilaya": c["hint_wilaya"],
             }
             k = kept.get(i)
             if k:
@@ -282,7 +367,7 @@ def run_analysis(job_id, prog, code_col, addr_cols, id_col, hint_cols):
                     rec[f] = k[f] if k[f] is not None else rec[f]
                 if k["decided_by"] in ("MANUEL", "IA", "GEO"):
                     rec.update(final_code=k["final_code"], final_wilaya=k["final_wilaya"],
-                               decided_by=k["decided_by"], needs_review=0)
+                               decided_by=k["decided_by"], needs_review=0, decided_user=k["decided_user"] or "")
             batch.append(tuple(rec[col] for col in ROW_COLS))
             if len(batch) >= 2000:
                 _insert(con, batch)
@@ -363,7 +448,7 @@ def rows(job_id: int, view: str = "review", status: str = "", commune: str = "",
 
 
 @app.post("/api/jobs/{job_id}/decide")
-def decide(job_id: int, payload: dict = Body(...)):
+def decide(job_id: int, request: Request, payload: dict = Body(...)):
     _job(job_id)
     idxs = [int(i) for i in payload.get("idxs", [])]
     code = (payload.get("code") or "").strip()
@@ -397,9 +482,12 @@ def decide(job_id: int, payload: dict = Body(...)):
         raise HTTPException(400, "Commune inconnue.")
     with connect() as con:
         for i in idxs:
+            prev = con.execute("SELECT final_code, final_wilaya, status FROM rows WHERE job_id=? AND idx=?",
+                               (job_id, i)).fetchone()
             con.execute("UPDATE rows SET final_code=?, final_wilaya=?, decided_by='MANUEL', needs_review=0,"
-                        " confidence=100, note=COALESCE(?, note) WHERE job_id=? AND idx=?",
-                        (code, wil, note, job_id, i))
+                        " confidence=100, note=COALESCE(?, note), decided_user=?, decided_at=CURRENT_TIMESTAMP"
+                        " WHERE job_id=? AND idx=?", (code, wil, note, who(request), job_id, i))
+            auth.audit(con, job_id, i, who(request), "decide", code, wil, dict(prev) if prev else None)
     return {"updated": len(idxs)}
 
 
@@ -707,6 +795,7 @@ def settings_test(payload: dict = Body(...)):
 
 # ------------------------------------------------------------------ export
 NEW_FIELDS = [("NV_WILAYA", 10), ("NV_CODE", 6), ("NV_COMMUN", 30), ("NV_CODOFF", 8), ("NV_DAIRA", 20),
+              ("VERIF_PAR", 20),
               ("STATUT", 14), ("DECIDE_PAR", 8), ("CONFIANCE", 3)]
 
 
@@ -719,6 +808,7 @@ def _new_values(r, by_code, fix_code):
         "NV_COMMUN": c["name_fr"] if c else "",
         "NV_CODOFF": (c.get("new_code") or "") if c else "",
         "NV_DAIRA": (c.get("daira") or "") if c else "",
+        "VERIF_PAR": r.get("decided_user") or "",
         "STATUT": r["status"],
         "DECIDE_PAR": r["decided_by"] or "",
         "CONFIANCE": str(r["confidence"] if r["confidence"] is not None else ""),
@@ -838,7 +928,187 @@ def download(job_id: int, name: str):
     return FileResponse(p, filename=p.name)
 
 
+# ------------------------------------------------------------------ verification by several users
+CLAIM_SECONDS = 600
+
+
+@app.post("/api/jobs/{job_id}/open")
+def job_open(job_id: int, payload: dict = Body(...)):
+    _job(job_id)
+    with connect() as con:
+        con.execute("UPDATE jobs SET verify_open=? WHERE id=?", (1 if payload.get("open") else 0, job_id))
+    return {"ok": True}
+
+
+@app.get("/api/jobs/{job_id}/progress")
+def job_progress(job_id: int):
+    _job(job_id)
+    with connect() as con:
+        per = [dict(r) for r in con.execute(
+            "SELECT user, SUM(CASE WHEN action='decide' THEN 1 WHEN action='undo' THEN -1 ELSE 0 END) n,"
+            " MAX(at) last FROM audit WHERE job_id=? GROUP BY user ORDER BY n DESC", (job_id,))]
+        left = con.execute("SELECT COUNT(*) FROM rows WHERE job_id=? AND needs_review=1", (job_id,)).fetchone()[0]
+    return {"per_user": per, "remaining": left}
+
+
+def _scope_sql(user):
+    codes = user.get("communes") or []
+    if not codes:
+        return "", []
+    q = ",".join("?" * len(codes))
+    return (f" AND (code_norm IN ({q}) OR det_code IN ({q}) OR ai_code IN ({q}) OR geo_code IN ({q}))",
+            codes * 4)
+
+
+def _open_job(job_id):
+    job = get_job(job_id)
+    if not job or not job.get("verify_open"):
+        raise HTTPException(404, "Ce fichier n'est pas ouvert à la vérification.")
+    return job
+
+
+@app.get("/api/v/jobs")
+def v_jobs(request: Request):
+    user = request.state.user
+    sc, args = _scope_sql(user)
+    out = []
+    with connect() as con:
+        for j in con.execute("SELECT id, name, row_count FROM jobs WHERE verify_open=1 ORDER BY id DESC"):
+            left = con.execute(f"SELECT COUNT(*) FROM rows WHERE job_id=? AND needs_review=1{sc}",
+                               [j["id"], *args]).fetchone()[0]
+            mine = con.execute("SELECT COALESCE(SUM(CASE WHEN action='decide' THEN 1 WHEN action='undo' THEN -1"
+                               " ELSE 0 END),0) FROM audit WHERE job_id=? AND user=?",
+                               (j["id"], user["username"])).fetchone()[0]
+            out.append({"id": j["id"], "name": j["name"], "remaining": left, "mine": mine})
+    return out
+
+
+def _v_item(r, id_col):
+    d = row_to_dict(r)
+    return {
+        "idx": d["idx"], "ident": d["data"].get(id_col, "") if id_col else "", "code_raw": d["code_raw"],
+        "code_norm": d["code_norm"], "address": d["address"], "status": d["status"], "candidates": d["det_candidates"],
+        "keyword": d["det_keyword"], "hint": d.get("hint_info") or "",
+        "hint_code": d.get("hint_code") or "", "hint_wilaya": d.get("hint_wilaya") or "",
+        "ai_code": d["ai_code"], "ai_conf": d["ai_conf"], "ai_reason": d["ai_reason"],
+        "geo_code": d["geo_code"], "geo_label": d["geo_label"], "same_count": d.get("same_count") or 1,
+    }
+
+
+@app.get("/api/v/jobs/{job_id}/next")
+def v_next(job_id: int, request: Request, n: int = 5):
+    job = _open_job(job_id)
+    user = request.state.user
+    me = user["username"]
+    sc, args = _scope_sql(user)
+    n = max(1, min(20, n))
+    now = time.time()
+    grp = ("(SELECT COUNT(*) FROM rows r2 WHERE r2.job_id=rows.job_id AND r2.needs_review=1"
+           " AND r2.addr_norm=rows.addr_norm AND rows.addr_norm<>'')")
+    with connect() as con:
+        # release my old claims, then claim the next records nobody else is looking at
+        con.execute("UPDATE rows SET claimed_by=NULL WHERE job_id=? AND claimed_by=?", (job_id, me))
+        rs = con.execute(
+            f"SELECT *, {grp} AS same_count FROM rows WHERE job_id=? AND needs_review=1{sc}"
+            " AND (claimed_by IS NULL OR claimed_at<?)"
+            " AND idx NOT IN (SELECT idx FROM skips WHERE job_id=? AND user=?)"
+            f" ORDER BY {grp} DESC, addr_norm, idx LIMIT ?",
+            [job_id, *args, now - CLAIM_SECONDS, job_id, me, n]).fetchall()
+        for r in rs:
+            con.execute("UPDATE rows SET claimed_by=?, claimed_at=? WHERE job_id=? AND idx=?", (me, now, job_id, r["idx"]))
+        left = con.execute(f"SELECT COUNT(*) FROM rows WHERE job_id=? AND needs_review=1{sc}",
+                           [job_id, *args]).fetchone()[0]
+    return {"items": [_v_item(r, job.get("id_col")) for r in rs], "remaining": left}
+
+
+@app.post("/api/v/jobs/{job_id}/decide")
+def v_decide(job_id: int, request: Request, payload: dict = Body(...)):
+    _open_job(job_id)
+    user = request.state.user
+    me = user["username"]
+    idx = int(payload.get("idx", -1))
+    code = (payload.get("code") or "").strip()
+    sc, args = _scope_sql(user)
+    ref = load_reference()
+    wil_of = {c["code"]: c["wilaya"] for c in ref["communes"]}
+    with connect() as con:
+        r = con.execute(f"SELECT * FROM rows WHERE job_id=? AND idx=? AND needs_review=1{sc}",
+                        [job_id, idx, *args]).fetchone()
+        if not r:
+            raise HTTPException(409, "Ce dossier a déjà été traité.")
+        if code == "SKIP":
+            con.execute("INSERT OR IGNORE INTO skips(job_id, idx, user) VALUES(?,?,?)", (job_id, idx, me))
+            con.execute("UPDATE rows SET claimed_by=NULL WHERE job_id=? AND idx=?", (job_id, idx))
+            auth.audit(con, job_id, idx, me, "skip")
+            return {"updated": 0}
+        if code == "AUTRE":
+            fc, fw = "", "AUTRE"
+        elif code in wil_of:
+            fc, fw = code, wil_of[code]
+        else:
+            raise HTTPException(400, "Commune inconnue.")
+        targets = [r]
+        if payload.get("same_address") and r["addr_norm"]:
+            targets += con.execute(
+                f"SELECT * FROM rows WHERE job_id=? AND needs_review=1 AND addr_norm=? AND idx<>?{sc}"
+                " AND (claimed_by IS NULL OR claimed_by=? OR claimed_at<?)",
+                [job_id, r["addr_norm"], idx, *args, me, time.time() - CLAIM_SECONDS]).fetchall()
+        for t in targets:
+            con.execute("UPDATE rows SET final_code=?, final_wilaya=?, decided_by='MANUEL', needs_review=0,"
+                        " confidence=100, decided_user=?, decided_at=CURRENT_TIMESTAMP, claimed_by=NULL"
+                        " WHERE job_id=? AND idx=?", (fc, fw, me, job_id, t["idx"]))
+            auth.audit(con, job_id, t["idx"], me, "decide", fc, fw, dict(t))
+    return {"updated": len(targets)}
+
+
+@app.get("/api/v/jobs/{job_id}/mine")
+def v_mine(job_id: int, request: Request):
+    _open_job(job_id)
+    me = request.state.user["username"]
+    with connect() as con:
+        rs = [dict(r) for r in con.execute(
+            "SELECT a.idx, a.code, a.wilaya, a.at, r.address FROM audit a JOIN rows r ON r.job_id=a.job_id AND r.idx=a.idx"
+            " WHERE a.job_id=? AND a.user=? AND a.action='decide' AND r.decided_user=? AND r.needs_review=0"
+            " ORDER BY a.id DESC LIMIT 15", (job_id, me, me))]
+    seen, out = set(), []
+    for r in rs:
+        if r["idx"] not in seen:
+            seen.add(r["idx"])
+            out.append(r)
+    return out
+
+
+@app.post("/api/v/jobs/{job_id}/undo")
+def v_undo(job_id: int, request: Request, payload: dict = Body(...)):
+    _open_job(job_id)
+    me = request.state.user["username"]
+    idx = int(payload.get("idx", -1))
+    with connect() as con:
+        r = con.execute("SELECT * FROM rows WHERE job_id=? AND idx=? AND decided_user=? AND decided_by='MANUEL'",
+                        (job_id, idx, me)).fetchone()
+        if not r:
+            raise HTTPException(409, "Vous ne pouvez annuler que vos propres décisions.")
+        a = con.execute("SELECT * FROM audit WHERE job_id=? AND idx=? AND user=? AND action='decide' ORDER BY id DESC LIMIT 1",
+                        (job_id, idx, me)).fetchone()
+        con.execute("UPDATE rows SET final_code=?, final_wilaya=?, decided_by='AUTO', needs_review=1, decided_user=''"
+                    " WHERE job_id=? AND idx=?",
+                    ((a["prev_code"] if a else "") or "", (a["prev_wilaya"] if a else "") or "", job_id, idx))
+        auth.audit(con, job_id, idx, me, "undo")
+    return {"ok": True}
+
+
 # ------------------------------------------------------------------ static UI
+@app.get("/")
+def home(request: Request):
+    if auth.SERVER:
+        user = auth.user_from_token(request.cookies.get(auth.COOKIE))
+        if not user:
+            return RedirectResponse("/login.html")
+        if user["role"] != "admin":
+            return RedirectResponse("/verifier.html")
+    return FileResponse(BASE / "static" / "index.html")
+
+
 app.mount("/", StaticFiles(directory=BASE / "static", html=True), name="static")
 
 

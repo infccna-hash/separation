@@ -18,7 +18,10 @@
       <div class="sub">Correction des adresses et répartition des dossiers par nouvelle wilaya</div>
     </div>
   </div>
-  <div class="current" id="currentJob">Aucun fichier ouvert</div>
+  <div style="text-align:right">
+    <div class="current" id="currentJob">Aucun fichier ouvert</div>
+    <div class="current hidden" id="whoami"></div>
+  </div>
 </header>
 
 <nav class="tabs" id="tabs">
@@ -29,6 +32,7 @@
   <button data-tab="carte">Carte</button>
   <button data-tab="export">5 · Export</button>
   <span class="grow"></span>
+  <button data-tab="equipe" class="hidden" id="tabEquipe">Équipe</button>
   <button data-tab="referentiel">Référentiel</button>
   <button data-tab="parametres">Paramètres</button>
 </nav>
@@ -246,6 +250,36 @@
     </div>
     <div class="actions"><button class="primary" id="btnExport">Générer les fichiers</button></div>
     <div id="exportResult"></div>
+  </div>
+</section>
+
+<!-- ============================================================ EQUIPE -->
+<section id="tab-equipe" class="tab">
+  <div class="grid2">
+    <div class="card">
+      <h2>Vérification par l'équipe</h2>
+      <p class="muted">Ouvrez le fichier en cours aux vérificateurs : ils ne voient que les dossiers à vérifier (identifiant, code saisi, adresse, suggestions), un à la fois, sur la page <a href="/verifier.html" target="_blank">/verifier.html</a>. Jamais les noms, montants ou autres colonnes.</p>
+      <label class="inline" style="margin:10px 0"><input type="checkbox" id="openJob"> Fichier ouvert à la vérification</label>
+      <table class="tbl compact" id="progTable"></table>
+      <div class="actions"><button id="btnProg">Actualiser</button><span class="muted small" id="progLeft"></span></div>
+    </div>
+    <div class="card">
+      <h2>Ajouter un utilisateur</h2>
+      <div class="row">
+        <label>Identifiant <input id="nuUser" placeholder="ex. karim.b" autocomplete="off"></label>
+        <label>Nom affiché <input id="nuName" placeholder="Karim B."></label>
+      </div>
+      <div class="row">
+        <label>Mot de passe (8 car. min.) <input id="nuPass" type="password" autocomplete="new-password"></label>
+        <label>Rôle <select id="nuRole"><option value="verif">Vérificateur</option><option value="admin">Administrateur</option></select></label>
+      </div>
+      <div class="field"><div class="lbl">Communes confiées (aucune cochée = toutes)</div><div class="checks" id="nuCommunes"></div></div>
+      <div class="actions"><button class="primary" id="btnAddUser">Créer le compte</button></div>
+    </div>
+  </div>
+  <div class="card">
+    <h2>Comptes</h2>
+    <div class="scroll"><table class="tbl" id="usersTable"></table></div>
   </div>
 </section>
 

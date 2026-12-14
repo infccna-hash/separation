@@ -1,0 +1,96 @@
+<!doctype html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Vérification · Séparation Laghouat / Aflou</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600&family=IBM+Plex+Mono:wght@400;500&family=Noto+Naskh+Arabic:wght@400;600&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="style.css">
+<style>
+  main { max-width: 860px; }
+  .vtop { display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap; margin-bottom: 14px; }
+  .vtop .prog { flex: 1; min-width: 220px; }
+  .vtop .bar { height: 8px; background: var(--line2); border-radius: 4px; overflow: hidden; margin-top: 6px; }
+  .vtop .bar div { height: 100%; background: var(--accent); width: 0; transition: width .3s; }
+  .rec .meta { display: flex; gap: 14px; flex-wrap: wrap; align-items: baseline; color: var(--muted); font-size: 13px; }
+  .rec .meta b { color: var(--ink); font-family: var(--mono); font-weight: 500; }
+  .rec .address { font-size: 22px; line-height: 1.35; margin: 14px 0 6px; font-weight: 500; word-break: break-word; }
+  .rec .gm { font-size: 13px; color: var(--accent); text-decoration: none; }
+  .hints { margin: 14px 0 4px; display: grid; gap: 6px; font-size: 13px; }
+  .hints div { color: var(--muted); }
+  .hints b { color: var(--ink); font-weight: 500; }
+  .q { font-weight: 600; margin: 18px 0 10px; }
+  .choices { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 10px; }
+  .choice { display: flex; align-items: center; justify-content: space-between; gap: 10px; text-align: left; padding: 12px 14px;
+    border: 1.5px solid var(--line); border-radius: 10px; background: #fff; font-size: 15px; cursor: pointer; white-space: normal; }
+  .choice:hover { border-color: var(--accent); background: var(--accent-soft); }
+  .choice .k { font: 500 12px var(--mono); color: var(--muted); border: 1px solid var(--line); border-radius: 5px; padding: 1px 6px; }
+  .choice small { display: block; color: var(--muted); font-size: 12px; margin-top: 2px; }
+  .other { display: flex; gap: 8px; margin-top: 12px; flex-wrap: wrap; }
+  .other select { flex: 1; min-width: 220px; }
+  .row2 { display: flex; gap: 10px; flex-wrap: wrap; margin-top: 14px; align-items: center; }
+  .same { background: #fffbea; border: 1px solid #f0e3b0; padding: 8px 12px; border-radius: 8px; font-size: 13px; margin-top: 14px; }
+  .same label { flex-direction: row; align-items: center; gap: 6px; color: var(--ink); font-size: 13px; }
+  .done { text-align: center; padding: 50px 20px; }
+  .done .big { font-size: 20px; font-weight: 600; margin-bottom: 6px; }
+  .keys { font-size: 12px; color: var(--muted); margin-top: 14px; }
+  .mine li { display: flex; justify-content: space-between; gap: 10px; padding: 6px 0; border-bottom: 1px solid var(--line2); font-size: 13px; }
+  .mine ul { list-style: none; padding: 0; margin: 0; }
+  .who-am-i { font-size: 13px; color: var(--muted); }
+</style>
+</head>
+<body>
+<header class="top">
+  <div class="brand">
+    <div class="mark">03<span>→</span>A</div>
+    <div><div class="title">Vérification des adresses</div><div class="sub">Séparation Laghouat / Aflou</div></div>
+  </div>
+  <div class="who-am-i"><span id="me"></span> · <a href="#" id="logout">Déconnexion</a></div>
+</header>
+<main>
+  <div class="vtop">
+    <select id="job"></select>
+    <div class="prog"><span id="progText">Chargement…</span><div class="bar"><div id="progBar"></div></div></div>
+  </div>
+
+  <div class="card rec" id="rec">
+    <div class="meta">
+      <span>Dossier <b id="ident"></b></span>
+      <span>Code saisi <b id="code"></b></span>
+      <span class="b st" id="status"></span>
+    </div>
+    <div class="address" id="address" dir="auto"></div>
+    <a class="gm" id="gm" target="_blank" rel="noopener">Voir l'adresse sur Google Maps ↗</a>
+    <div class="hints" id="hints"></div>
+
+    <div class="q">Quelle est la commune de résidence ?</div>
+    <div class="choices" id="choices"></div>
+    <div class="other">
+      <select id="otherSel"></select>
+      <button id="otherBtn">Valider cette commune</button>
+    </div>
+    <div class="same hidden" id="sameBox"><label><input type="checkbox" id="same" checked> Appliquer aussi aux <b id="sameN"></b> autres dossiers qui ont exactement la même adresse</label></div>
+    <div class="row2">
+      <button id="hors">Hors wilaya (autre wilaya que Laghouat / Aflou)</button>
+      <button class="ghost" id="skip">Je ne sais pas — passer</button>
+      <span class="grow"></span>
+      <button class="ghost" id="undoLast">Annuler ma dernière décision</button>
+    </div>
+    <div class="keys">Raccourcis : <b>1</b>–<b>5</b> choisir une proposition · <b>P</b> passer · <b>Z</b> annuler la dernière décision</div>
+  </div>
+
+  <div class="card done hidden" id="done">
+    <div class="big">Plus aucun dossier à vérifier ici.</div>
+    <div class="muted">Merci ! Revenez plus tard si l'administrateur ajoute de nouveaux dossiers.</div>
+  </div>
+
+  <div class="card mine">
+    <h2>Mes dernières décisions</h2>
+    <ul id="mine"></ul>
+  </div>
+</main>
+<div id="toast"></div>
+<script src="verifier.js"></script>
+</body>
+</html>

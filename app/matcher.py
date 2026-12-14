@@ -388,6 +388,7 @@ def hint_vote(hints_row, learned):
 def apply_hints(rec, learned, matcher: Matcher):
     """Use learned hint columns to settle or challenge a record. Mutates and returns rec."""
     code_h, wil_h, label = hint_vote(rec["hints"], learned)
+    rec["hint_code"], rec["hint_wilaya"] = code_h or "", wil_h or ""
     if not wil_h:
         return rec
     st = rec["status"]

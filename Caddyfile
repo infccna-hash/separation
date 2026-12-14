@@ -1,0 +1,7 @@
+# Optional HTTPS front for the server deployment (see docker-compose.yml).
+# Inside the agency network with no public domain, "tls internal" issues a local certificate;
+# browsers will ask once to trust it.
+separation.cnr.local {
+	tls internal
+	reverse_proxy app:8000
+}

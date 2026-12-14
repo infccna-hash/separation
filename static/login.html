@@ -1,0 +1,46 @@
+<!doctype html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Connexion · Séparation Laghouat / Aflou</title>
+<link rel="stylesheet" href="style.css">
+<style>
+  .login { max-width: 380px; margin: 12vh auto 0; }
+  .login .card { padding: 26px 26px 22px; }
+  .login label { display: flex; margin: 12px 0; }
+  .login input { width: 100%; padding: 10px 12px; }
+  .login button { width: 100%; padding: 10px; margin-top: 6px; }
+  .err { color: var(--rev); font-size: 13px; min-height: 18px; margin-top: 8px; }
+</style>
+</head>
+<body>
+<div class="login">
+  <div class="brand" style="margin-bottom:16px">
+    <div class="mark">03<span>→</span>A</div>
+    <div><div class="title">Séparation Laghouat / Aflou</div><div class="sub">CNR · Agence locale de Laghouat</div></div>
+  </div>
+  <form class="card" id="f">
+    <h2>Connexion</h2>
+    <label>Identifiant <input id="u" autocomplete="username" autofocus required></label>
+    <label>Mot de passe <input id="p" type="password" autocomplete="current-password" required></label>
+    <button class="primary" type="submit">Se connecter</button>
+    <div class="err" id="err"></div>
+  </form>
+</div>
+<script>
+document.getElementById("f").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const err = document.getElementById("err");
+  err.textContent = "";
+  try {
+    const r = await fetch("/api/login", { method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ username: document.getElementById("u").value, password: document.getElementById("p").value }) });
+    const d = await r.json();
+    if (!r.ok) { err.textContent = d.detail || "Erreur"; return; }
+    location.href = d.user.role === "admin" ? "/" : "/verifier.html";
+  } catch { err.textContent = "Serveur injoignable."; }
+});
+</script>
+</body>
+</html>

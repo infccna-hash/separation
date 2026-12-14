@@ -17,6 +17,47 @@ http://127.0.0.1:8000.
 To try it without real data: `python exemples/make_sample.py` creates `exemples/exemple_pensions.dbf`
 (3,000 fake, deliberately messy records in Arabic + French).
 
+## Server deployment (several verifiers)
+
+On a server, the app runs in **server mode**: login required, two roles.
+
+| Role | Sees |
+|---|---|
+| **Administrateur** | the full app: import, analysis, keywords, AI/Maps, export, référentiel, settings, accounts |
+| **Vérificateur** | only `/verifier.html`: one record at a time (ID, typed code, address, suggestions) and a commune to pick. No names, amounts or other columns, no import/export/settings |
+
+How verification is shared:
+- The admin opens a file to verification (*Équipe* tab) and creates accounts, optionally limited to some communes.
+- Each verifier receives records nobody else is looking at (10-minute claim); a record decided by a colleague is never decided twice.
+- One click can apply a decision to every record with the same address.
+- "Je ne sais pas" passes a record without blocking it for colleagues; each verifier can undo their own decisions.
+- Every decision is logged (who, when, before/after) and exported in column `VERIF_PAR`. The *Équipe* tab shows progress per verifier.
+
+### Install with Docker (recommended)
+
+```
+git clone https://github.com/infccna-hash/separation.git && cd separation
+docker compose up -d --build
+docker compose logs app        # shows the initial admin password (also in data/admin_password.txt)
+```
+
+Open `http://<server-ip>:8000`, log in as `admin`, change the password (*Équipe*), then create the verifier
+accounts. Data lives in `./data` next to `docker-compose.yml`: back it up.
+
+Without Docker (Linux): `./run-server.sh` (same thing, port 8000).
+
+### Security checklist
+
+- Keep the server on the **agency network only** — this is pensioner data. Do not expose port 8000 to the internet.
+- For HTTPS on the intranet, enable the optional Caddy service in `docker-compose.yml` (edit `Caddyfile`) and set
+  `SEPARATION_HTTPS=1`.
+- Passwords are stored hashed (PBKDF2-SHA256); sessions expire after 12 h; 8 failed logins from one address lock
+  it for 10 minutes.
+- Delete `data/admin_password.txt` after the first login.
+- DeepSeek / Google keys are only visible to admins, masked.
+
+On the laptop (`run.bat` / `run.sh`) nothing changes: local mode, no login, listening on 127.0.0.1 only.
+
 ## Workflow
 
 1. **Fichier** — drop the DBF/Excel. Columns are guessed (code commune, address, ID); check them, then *Lancer l'analyse*.

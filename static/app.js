@@ -34,6 +34,7 @@ function showTab(name) {
   if (name === "carte") loadMap();
   if (name === "referentiel") renderRef();
   if (name === "parametres") loadSettings();
+  if (name === "equipe") loadTeam();
   location.hash = name;
 }
 $$(".tabs button").forEach((b) => b.addEventListener("click", () => showTab(b.dataset.tab)));
@@ -481,6 +482,18 @@ $("#btnTestG").addEventListener("click", testConn("google", "#gTest"));
 /* ---------------------------------------------------------------- boot */
 (async function boot() {
   try {
+    const me = await fetch("/api/me");
+    if (me.status === 401) { location.href = "/login.html"; return; }
+    if (me.status === 403) { location.href = "/verifier.html"; return; }
+    const meD = await me.json();
+    S.me = meD.user; S.server = meD.server;
+    if (S.server) {
+      if (S.me.role !== "admin") { location.href = "/verifier.html"; return; }
+      $("#tabEquipe").classList.remove("hidden");
+      $("#whoami").classList.remove("hidden");
+      $("#whoami").innerHTML = `${esc(S.me.display || S.me.username)} · <a href="#" id="logoutA">Déconnexion</a>`;
+      $("#logoutA").addEventListener("click", async (e) => { e.preventDefault(); await fetch("/api/logout", { method: "POST" }); location.href = "/login.html"; });
+    }
     await loadRef();
     await loadJobs();
     let id = null;
@@ -490,3 +503,57 @@ $("#btnTestG").addEventListener("click", testConn("google", "#gTest"));
     if (h && $("#tab-" + h)) showTab(h);
   } catch (e) { toast(e.message, true); }
 })();
+
+/* ---------------------------------------------------------------- team (server mode) */
+const communeChecks = (sel, chosen = []) => S.ref.communes.map((c) =>
+  `<label><input type="checkbox" value="${c.code}" ${chosen.includes(c.code) ? "checked" : ""}> ${c.code} ${esc(c.name_fr)}</label>`).join("");
+
+const loadTeam = safe(async () => {
+  $("#nuCommunes").innerHTML = communeChecks();
+  const users = await api("/api/users");
+  $("#usersTable").innerHTML = `<thead><tr><th>Identifiant</th><th>Nom</th><th>Rôle</th><th>Communes</th><th>Actif</th><th>Dernière connexion</th><th></th></tr></thead><tbody>` +
+    users.map((u) => `<tr data-u="${u.id}">
+      <td class="mono">${esc(u.username)}</td>
+      <td><input data-f="display" value="${esc(u.display || "")}"></td>
+      <td><select data-f="role"><option value="verif" ${u.role === "verif" ? "selected" : ""}>Vérificateur</option><option value="admin" ${u.role === "admin" ? "selected" : ""}>Administrateur</option></select></td>
+      <td><input data-f="communes" value="${esc((u.communes || []).join(", "))}" placeholder="toutes" title="Codes séparés par des virgules, ex. 0319, 0316"></td>
+      <td><input type="checkbox" data-f="active" ${u.active ? "checked" : ""}></td>
+      <td class="small muted">${esc(u.last_login || "jamais")}</td>
+      <td style="white-space:nowrap"><input data-f="password" type="password" placeholder="nouveau mot de passe" style="width:150px" autocomplete="new-password"> <button data-save="${u.id}">Enregistrer</button></td></tr>`).join("") + "</tbody>";
+  $$("[data-save]").forEach((b) => b.addEventListener("click", safe(async () => {
+    const tr = b.closest("tr"), get = (f) => $(`[data-f="${f}"]`, tr);
+    await api(`/api/users/${b.dataset.save}`, { method: "PUT", json: {
+      username: $("td.mono", tr).textContent, display: get("display").value, role: get("role").value,
+      communes: get("communes").value.split(/[,; ]+/).map((x) => x.trim()).filter(Boolean),
+      active: get("active").checked, password: get("password").value || undefined } });
+    toast("Compte enregistré"); loadTeam();
+  })));
+  if (S.job) {
+    $("#openJob").checked = !!S.job.verify_open;
+    loadProgress();
+  } else {
+    $("#progTable").innerHTML = `<tbody><tr><td class="muted">Ouvrez d'abord un fichier (onglet 1).</td></tr></tbody>`;
+  }
+});
+const loadProgress = safe(async () => {
+  if (!S.job) return;
+  const p = await api(`/api/jobs/${S.job.id}/progress`);
+  $("#progLeft").textContent = `${fmt(p.remaining)} dossiers restent à vérifier`;
+  $("#progTable").innerHTML = p.per_user.length ? `<thead><tr><th>Utilisateur</th><th>Dossiers décidés</th><th>Dernière activité</th></tr></thead><tbody>` +
+    p.per_user.map((u) => `<tr><td>${esc(u.user)}</td><td>${fmt(u.n)}</td><td class="small muted">${esc(u.last)}</td></tr>`).join("") + "</tbody>"
+    : `<tbody><tr><td class="muted">Aucune décision encore.</td></tr></tbody>`;
+});
+$("#btnProg").addEventListener("click", loadProgress);
+$("#openJob").addEventListener("change", safe(async (e) => {
+  if (!S.job) return;
+  await api(`/api/jobs/${S.job.id}/open`, { method: "POST", json: { open: e.target.checked } });
+  S.job.verify_open = e.target.checked ? 1 : 0;
+  toast(e.target.checked ? "Fichier ouvert aux vérificateurs" : "Fichier fermé aux vérificateurs");
+}));
+$("#btnAddUser").addEventListener("click", safe(async () => {
+  await api("/api/users", { method: "POST", json: {
+    username: $("#nuUser").value, display: $("#nuName").value, password: $("#nuPass").value, role: $("#nuRole").value,
+    communes: $$("#nuCommunes input:checked").map((i) => i.value) } });
+  ["#nuUser", "#nuName", "#nuPass"].forEach((s) => ($(s).value = ""));
+  toast("Compte créé"); loadTeam();
+}));
