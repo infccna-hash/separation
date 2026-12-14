@@ -204,3 +204,6 @@ button.chip:hover { border-color: var(--accent); background: var(--accent-soft);
   .bulk button { white-space: normal; text-align: left; }
   .tabs { padding: 0 6px; }
 }
+
+.tbl th.sel-hint { background: var(--accent-soft); color: var(--accent); }
+.bulk label.inline { color: var(--ink); font-size: 13px; }

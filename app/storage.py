@@ -35,6 +35,7 @@ ROW_COLS = [
     "code_norm", "code_kind", "det_code", "det_method", "det_score", "det_candidates", "det_keyword",
     "status", "final_code", "final_wilaya", "confidence", "needs_review", "decided_by",
     "ai_code", "ai_conf", "ai_reason", "geo_lat", "geo_lng", "geo_code", "geo_label", "geo_dist", "note",
+    "addr_norm", "hint_info",
 ]
 
 
@@ -75,6 +76,13 @@ def init_db():
         );
         CREATE TABLE IF NOT EXISTS geocache(query TEXT PRIMARY KEY, result TEXT);
         """)
+        # migrations for databases created by earlier versions
+        for table, col, typ in (("rows", "addr_norm", "TEXT"), ("rows", "hint_info", "TEXT"),
+                                ("jobs", "hint_cols", "TEXT"), ("jobs", "hint_stats", "TEXT")):
+            have = {r[1] for r in con.execute(f"PRAGMA table_info({table})")}
+            if col not in have:
+                con.execute(f"ALTER TABLE {table} ADD COLUMN {col} {typ}")
+        con.execute("CREATE INDEX IF NOT EXISTS rows_addr ON rows(job_id, addr_norm)")
 
 
 # ------------------------------------------------------------ JSON files
@@ -134,8 +142,9 @@ def get_job(job_id):
     if not r:
         return None
     j = dict(r)
-    for k in ("columns", "fields", "sheets", "addr_cols"):
+    for k in ("columns", "fields", "sheets", "addr_cols", "hint_cols"):
         j[k] = json.loads(j[k]) if j.get(k) else ([] if k != "fields" else None)
+    j["hint_stats"] = json.loads(j["hint_stats"]) if j.get("hint_stats") else {}
     return j
 
 

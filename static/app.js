@@ -4,7 +4,7 @@ const $$ = (s, el = document) => [...el.querySelectorAll(s)];
 const esc = (v) => String(v ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 
 const S = { job: null, ref: null, communes: {}, view: "review", page: 1, size: 50, selected: new Set(), polling: null, map: null };
-const STATUS_LABEL = { CONFIRME: "Confirmé", CODE_SEUL: "Code seul", MEME_WILAYA: "Même wilaya", ADRESSE_SEULE: "Adresse seule", CONFLIT: "Conflit", INCONNU: "Inconnu", HORS_WILAYA: "Hors wilaya" };
+const STATUS_LABEL = { CONFIRME: "Confirmé", CODE_SEUL: "Code seul", MEME_WILAYA: "Même wilaya", ADRESSE_SEULE: "Adresse seule", CONFLIT: "Conflit", INCONNU: "Inconnu", HORS_WILAYA: "Hors wilaya", INDICE: "Indice" };
 const WIL_LABEL = { AFLOU: "Aflou", LAGHOUAT: "Laghouat", A_VERIFIER: "À vérifier", AUTRE: "Hors wilaya" };
 
 async function api(path, opts = {}) {
@@ -125,6 +125,8 @@ async function renderMapping(preview) {
   $("#mapCode").innerHTML = colOpts(jj.code_col);
   $("#mapId").innerHTML = colOpts(jj.id_col);
   $("#mapAddr").innerHTML = jj.columns.map((c) => `<label><input type="checkbox" value="${esc(c)}" ${jj.addr_cols.includes(c) ? "checked" : ""}> ${esc(c)}</label>`).join("");
+  const hints = jj.hint_cols || [];
+  $("#mapHint").innerHTML = jj.columns.map((c) => `<label><input type="checkbox" value="${esc(c)}" ${hints.includes(c) ? "checked" : ""}> ${esc(c)}</label>`).join("");
   $("#mapEnc").value = jj.encoding;
   $("#mapEnc").closest("label").classList.toggle("hidden", !(jj.ext === ".dbf" || jj.ext === ".csv"));
   $("#sheetWrap").classList.toggle("hidden", !(jj.sheets && jj.sheets.length > 1));
@@ -136,12 +138,14 @@ function renderPreview() {
   const jj = S.job, p = lastPreview || [];
   const code = $("#mapCode").value, id = $("#mapId").value;
   const addr = $$("#mapAddr input:checked").map((i) => i.value);
-  const cls = (c) => (c === code ? "sel-code" : addr.includes(c) ? "sel-addr" : c === id ? "sel-id" : "");
+  const hint = $$("#mapHint input:checked").map((i) => i.value);
+  const cls = (c) => (c === code ? "sel-code" : addr.includes(c) ? "sel-addr" : c === id ? "sel-id" : hint.includes(c) ? "sel-hint" : "");
   $("#previewTable").innerHTML = `<thead><tr>${jj.columns.map((c) => `<th class="${cls(c)}">${esc(c)}</th>`).join("")}</tr></thead>
     <tbody>${p.map((r) => `<tr>${jj.columns.map((c) => `<td dir="auto">${esc(r[c])}</td>`).join("")}</tr>`).join("")}</tbody>`;
 }
 ["#mapCode", "#mapId"].forEach((s) => $(s).addEventListener("change", renderPreview));
 $("#mapAddr").addEventListener("change", renderPreview);
+$("#mapHint").addEventListener("change", renderPreview);
 const reloadWith = safe(async (body) => {
   const r = await api(`/api/jobs/${S.job.id}/reload`, { method: "POST", json: body });
   S.job = r.job; setCurrent(); renderMapping(r.preview);
@@ -150,7 +154,7 @@ $("#mapEnc").addEventListener("change", () => reloadWith({ encoding: $("#mapEnc"
 $("#mapSheet").addEventListener("change", () => reloadWith({ sheet: $("#mapSheet").value }));
 
 $("#btnAnalyze").addEventListener("click", safe(async () => {
-  const body = { code_col: $("#mapCode").value, id_col: $("#mapId").value, addr_cols: $$("#mapAddr input:checked").map((i) => i.value) };
+  const body = { code_col: $("#mapCode").value, id_col: $("#mapId").value, addr_cols: $$("#mapAddr input:checked").map((i) => i.value), hint_cols: $$("#mapHint input:checked").map((i) => i.value) };
   await api(`/api/jobs/${S.job.id}/analyze`, { method: "POST", json: body });
   Object.assign(S.job, body);
   pollTask(() => { S.job.analyzed = 1; showTab("resultats"); loadJobs(); });
@@ -242,7 +246,7 @@ $("#next").addEventListener("click", () => { S.page++; loadRows(); });
 
 const loadRows = safe(async () => {
   if (!S.job?.analyzed) { $("#rowsTable").innerHTML = `<tr><td class="muted">Lancez d'abord l'analyse.</td></tr>`; return; }
-  const q = new URLSearchParams({ view: S.view, status: $("#fStatus").value, commune: $("#fCommune").value, q: $("#fSearch").value, page: S.page, size: S.size });
+  const q = new URLSearchParams({ view: S.view, status: $("#fStatus").value, commune: $("#fCommune").value, q: $("#fSearch").value, page: S.page, size: S.size, sort: S.view === "review" ? "group" : "idx" });
   const d = await api(`/api/jobs/${S.job.id}/rows?${q}`);
   const pages = Math.max(1, Math.ceil(d.total / d.size));
   if (S.page > pages) { S.page = pages; return loadRows(); }
@@ -267,6 +271,7 @@ function rowHtml(r) {
     `<span class="muted small">rien</span>`;
   let sugg = "";
   if (r.det_keyword) sugg += `<div class="who">mot-clé « ${esc(r.det_keyword)} »</div>`;
+  if (r.hint_info) sugg += `<div class="who" title="Colonne indice">indice : ${esc(r.hint_info)}</div>`;
   if (r.ai_code) sugg += `<button class="chip ai" data-acc="${r.ai_code}" data-idx="${r.idx}" title="${esc(r.ai_reason)}">IA : ${esc(cname(r.ai_code))} <span class="sc">${r.ai_conf}%</span></button>`;
   else if (r.ai_conf === 0) sugg += `<span class="chip ai" title="${esc(r.ai_reason)}">IA : incertain</span>`;
   if (r.geo_code) sugg += `<button class="chip geo" data-acc="${r.geo_code}" data-idx="${r.idx}" title="${esc(r.geo_label)}">Maps : ${esc(cname(r.geo_code))}</button>`;
@@ -279,7 +284,7 @@ function rowHtml(r) {
     <td class="mono">${r.idx + 1}</td>
     ${idCol ? `<td class="mono">${esc(r.data[idCol])}</td>` : ""}
     <td class="mono">${esc(r.code_raw) || '<span class="muted">vide</span>'}</td>
-    <td class="addr" dir="auto">${esc(r.address) || '<span class="muted">vide</span>'} <a class="maplink" href="${gm}" target="_blank" rel="noopener" title="Voir sur Google Maps">↗</a></td>
+    <td class="addr" dir="auto">${esc(r.address) || '<span class="muted">vide</span>'} <a class="maplink" href="${gm}" target="_blank" rel="noopener" title="Voir sur Google Maps">↗</a>${r.same_count > 1 ? ` <span class="b st" title="Lignes à vérifier avec la même adresse">×${r.same_count}</span>` : ""}</td>
     <td><span class="b st">${STATUS_LABEL[r.status] || r.status}</span></td>
     <td>${cand}</td>
     <td>${sugg || '<span class="muted small">—</span>'}</td>
@@ -291,8 +296,9 @@ function updateSel() { $("#selCount").textContent = `${S.selected.size} sélecti
 
 const decide = safe(async (idxs, code) => {
   if (!code || !idxs.length) return;
-  await api(`/api/jobs/${S.job.id}/decide`, { method: "POST", json: { idxs, code } });
-  toast(code === "RESET" ? "Décision annulée" : `${idxs.length} ligne${idxs.length > 1 ? "s" : ""} → ${code === "AUTRE" ? "hors wilaya" : cname(code)}`);
+  const d = await api(`/api/jobs/${S.job.id}/decide`, { method: "POST", json: { idxs, code, same_address: $("#sameAddr").checked } });
+  const n = d.updated || idxs.length;
+  toast(code === "RESET" ? "Décision annulée" : `${n} ligne${n > 1 ? "s" : ""} → ${code === "AUTRE" ? "hors wilaya" : cname(code)}`);
   loadRows(); loadSummary(true);
 });
 $("#btnBulk").addEventListener("click", () => {
@@ -347,6 +353,10 @@ const learn = safe(async () => {
       <td dir="auto"><b>${esc(s.term)}</b></td><td>${esc(cname(s.code))}</td><td>${s.support}</td><td>${Math.round(s.purity * 100)} %</td><td>${s.would_fix || ""}</td></tr>`).join("") + "</tbody>"
     : `<tbody><tr><td class="muted">Aucun terme assez fréquent.</td></tr></tbody>`;
   S.learned = d.suggestions;
+  const hrows = Object.entries(d.hints || {}).flatMap(([col, h]) => (h.values || []).map((v) => ({ col, ...v })));
+  $("#hintTable").innerHTML = hrows.length ? `<thead><tr><th>Colonne</th><th>Valeur</th><th>Wilaya</th><th>Commune</th><th>Vu</th><th>Pureté</th></tr></thead><tbody>` +
+    hrows.map((h) => `<tr><td>${esc(h.col)}</td><td dir="auto"><b>${esc(h.value)}</b></td><td><span class="b ${h.wilaya}">${WIL_LABEL[h.wilaya] || h.wilaya}</span></td><td>${h.code ? esc(cname(h.code)) : '<span class="muted">plusieurs</span>'}</td><td>${h.support}</td><td>${Math.round(h.wpurity * 100)} %</td></tr>`).join("") + "</tbody>"
+    : `<tbody><tr><td class="muted">Aucune colonne indice choisie (onglet Fichier), ou rien d'assez fiable.</td></tr></tbody>`;
   $("#unknownTerms").innerHTML = d.unknown.map((u) =>
     `<span class="chip" dir="auto">${esc(u.term)} <span class="sc">${u.count}</span><select data-term="${esc(u.term)}"><option value="">→ commune</option>${S.ref.communes.map((c) => `<option value="${c.code}">${c.code} ${esc(c.name_fr)}</option>`).join("")}</select></span>`).join("") || '<span class="muted">Rien.</span>';
   $$("#unknownTerms select").forEach((s) => s.addEventListener("change", safe(async () => {
@@ -392,6 +402,7 @@ $("#btnExport").addEventListener("click", safe(async () => {
   const formats = [$("#xDbf").checked && "dbf", $("#xXlsx").checked && "xlsx"].filter(Boolean);
   const d = await api(`/api/jobs/${S.job.id}/export`, { method: "POST", json: { formats, fix_code: $("#xFix").checked } });
   $("#exportResult").innerHTML = `<p>${Object.entries(d.counts).map(([k, v]) => `<span class="b ${k}">${WIL_LABEL[k]} ${fmt(v)}</span>`).join(" ")}</p>
+    ${d.corrections ? `<p class="muted small">${fmt(d.corrections)} codes à corriger dans la base d'origine : voir le fichier CORRECTIONS.</p>` : ""}
     ${d.counts.A_VERIFIER ? `<p class="muted small">${fmt(d.counts.A_VERIFIER)} lignes restent à vérifier : elles sont dans le fichier A_VERIFIER, pas dans les fichiers des wilayas.</p>` : ""}
     <div class="files">${d.files.map((f) => `<a href="/api/download/${S.job.id}/${encodeURIComponent(f)}" download><span>${esc(f)}</span><span>Télécharger ↓</span></a>`).join("")}</div>`;
 }));

@@ -15,6 +15,7 @@ CONFLIT = "CONFLIT"              # code and address point to different wilayas
 ADRESSE_SEULE = "ADRESSE_SEULE"  # code missing/invalid, commune found in address
 INCONNU = "INCONNU"              # nothing usable
 HORS_WILAYA = "HORS_WILAYA"      # code belongs to another wilaya (not 03)
+INDICE = "INDICE"                # settled by a hint column (post office, agency…) learned from the file
 
 REVIEW_STATUSES = {CONFLIT, INCONNU}
 
@@ -245,7 +246,8 @@ class Matcher:
 
 # ---------- pattern learning ----------
 def _terms(address):
-    toks = [t for t, _ in tokens(address, keep_stopwords=False) if t and not t.isdigit() and len(t) >= 3]
+    toks = [t for t, _ in tokens(address, keep_stopwords=False)
+            if t and len(t) >= 3 and (not t.isdigit() or len(t) == 5)]   # 5 digits = postal code
     seen = set(toks)
     for a, b in zip(toks, toks[1:]):
         seen.add(f"{a} {b}")
@@ -308,3 +310,119 @@ def frequent_unknown_terms(addresses, matcher: Matcher, limit=100):
                 continue
             cnt[t] += 1
     return [{"term": t, "count": c} for t, c in cnt.most_common(limit)]
+
+
+# ---------- hint columns ----------
+def hint_value(v):
+    """Normalize a hint cell (post office, agency…): 'B.P. Aflou ' == 'BP AFLOU' == 'bp aflou'."""
+    if v in (None, ""):
+        return ""
+    out, run = [], []
+    for t in norm_phrase(v).split():
+        if len(t) == 1 and t.isalpha():
+            run.append(t)            # spaced initials: b p -> bp, c c p -> ccp
+            continue
+        if run:
+            out.append("".join(run))
+            run = []
+        out.append(t)
+    if run:
+        out.append("".join(run))
+    return " ".join(out)
+
+
+def learn_hints(recs, hint_cols, matcher: Matcher, min_support=5, min_purity=0.9):
+    """Learn, for each hint column, which value always goes with one commune (or at least one wilaya).
+
+    recs: list of dicts with 'hints' {col: normalized value}, 'status', 'final_code'.
+    Only CONFIRME records (code and address agree) are used as truth.
+    Returns {col: {value: {"code", "wilaya", "support", "purity", "wpurity"}}}.
+    """
+    by = {c: defaultdict(Counter) for c in hint_cols}
+    for r in recs:
+        if r["status"] != CONFIRME or not r["final_code"]:
+            continue
+        for c in hint_cols:
+            v = r["hints"].get(c)
+            if v:
+                by[c][v][r["final_code"]] += 1
+    out = {}
+    for c, vals in by.items():
+        learned = {}
+        for v, cnt in vals.items():
+            total = sum(cnt.values())
+            if total < min_support:
+                continue
+            code, n = cnt.most_common(1)[0]
+            wcnt = Counter()
+            for cc, k in cnt.items():
+                wcnt[matcher.wilaya_of(cc)] += k
+            wil, wn = wcnt.most_common(1)[0]
+            purity, wpurity = n / total, wn / total
+            if wpurity < min_purity:
+                continue          # value shared by both wilayas: useless
+            learned[v] = {"code": code if purity >= min_purity else "", "wilaya": wil,
+                          "support": total, "purity": round(purity, 3), "wpurity": round(wpurity, 3)}
+        out[c] = learned
+    return out
+
+
+def hint_vote(hints_row, learned):
+    """Combine the hint columns of one record. Returns (code, wilaya, label) or (None, None, '')."""
+    votes = []
+    for c, v in hints_row.items():
+        h = learned.get(c, {}).get(v)
+        if h:
+            votes.append((c, v, h))
+    if not votes:
+        return None, None, ""
+    wils = {h["wilaya"] for _, _, h in votes}
+    if len(wils) > 1:
+        return None, None, "indices contradictoires"
+    codes = {h["code"] for _, _, h in votes if h["code"]}
+    code = codes.pop() if len(codes) == 1 else ""
+    c, v, h = max(votes, key=lambda x: x[2]["support"])
+    return code, h["wilaya"], f"{c}={v} ({h['support']} cas, {int(h['wpurity'] * 100)}%)"
+
+
+def apply_hints(rec, learned, matcher: Matcher):
+    """Use learned hint columns to settle or challenge a record. Mutates and returns rec."""
+    code_h, wil_h, label = hint_vote(rec["hints"], learned)
+    if not wil_h:
+        return rec
+    st = rec["status"]
+    code_side = rec["code_norm"]
+    addr_side = rec["det_code"] if rec["det_score"] >= 55 else ""
+
+    def settle(code, wil, conf):
+        rec.update(status=INDICE, final_code=code or "", final_wilaya=wil, confidence=conf, needs_review=False,
+                   hint_info=label)
+
+    if st == INCONNU or (st == ADRESSE_SEULE and rec["needs_review"]):
+        if addr_side and matcher.wilaya_of(addr_side) == wil_h:
+            settle(addr_side, wil_h, 85)
+        elif not addr_side:
+            settle(code_h, wil_h, 80 if code_h else 70)
+        else:
+            rec["hint_info"] = label + " — contredit l'adresse"
+    elif st == CONFLIT:
+        sides = [x for x in (code_side, addr_side) if x and matcher.wilaya_of(x) == wil_h]
+        if sides:
+            pick = code_h if code_h in sides else sides[0]
+            settle(pick, wil_h, 85)
+        else:
+            rec["hint_info"] = label + " — ne tranche pas"
+    elif st == CODE_SEUL:
+        if matcher.wilaya_of(code_side) != wil_h:
+            # typical default-code error: 0301 typed, but the post office / agency says Aflou
+            rec.update(status=CONFLIT, final_code="", final_wilaya="", confidence=40, needs_review=True,
+                       hint_info=label + " — contredit le code")
+        else:
+            rec["confidence"] = max(rec["confidence"], 85)
+            rec["hint_info"] = label
+    elif st in (CONFIRME, MEME_WILAYA, ADRESSE_SEULE):
+        if rec["final_wilaya"] and rec["final_wilaya"] != wil_h:
+            rec["hint_info"] = label + " — autre wilaya (à surveiller)"
+        else:
+            rec["hint_info"] = label
+    return rec

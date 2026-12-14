@@ -15,8 +15,8 @@ from fastapi.staticfiles import StaticFiles
 from . import ai_deepseek, geo_google
 from .io_files import read_table, write_dbf, write_excel
 from .matcher import (CODE_SEUL, CONFIRME, CONFLIT, HORS_WILAYA, INCONNU, MEME_WILAYA, ADRESSE_SEULE, Matcher,
-                      frequent_unknown_terms, learn_terms)
-from .normalize import norm_code
+                      apply_hints, frequent_unknown_terms, hint_value, learn_hints, learn_terms)
+from .normalize import norm_code, norm_phrase
 from .reference_default import AFLOU, LAGHOUAT, default_reference
 from .storage import (BASE, EXPORTS, ROW_COLS, UPLOADS, connect, get_job, init_db, list_keywords, load_reference,
                       load_settings, row_to_dict, save_reference, save_settings)
@@ -54,6 +54,7 @@ def start_task(job_id, kind, fn, *args):
 
 # ------------------------------------------------------------------ guessing columns
 CODE_NAME = re.compile(r"(code|cod|cde).*(com|cne)|^(com|cne|commune|code_?c|codcom|cod_com|c_com)", re.I)
+HINT_NAME = re.compile(r"bureau|poste|payeur|agence|agency|ccp|banque|bank|guichet|centre_?pai|bp_|^bp$|مكتب|بريد", re.I)
 ADDR_NAME = re.compile(r"adr|addr|adress|address|domic|resid|lieu|عنوان|سكن|commune|localit|ville|quartier", re.I)
 
 
@@ -75,14 +76,16 @@ def guess_columns(columns, rows, m: Matcher):
         avg_len = sum(len(v) for v in filled) / len(filled)
         addr_scores[col] = found / min(len(filled), 600) + (0.4 if ADDR_NAME.search(col) else 0) + min(avg_len, 40) / 200
     code_col = max(code_scores, key=code_scores.get) if code_scores and max(code_scores.values()) > 0.3 else ""
-    addr = sorted(((s, c) for c, s in addr_scores.items() if c != code_col and s >= 0.35), reverse=True)
+    addr = sorted(((s, c) for c, s in addr_scores.items()
+                   if c != code_col and s >= 0.35 and not HINT_NAME.search(c)), reverse=True)
     addr_cols = [c for _, c in addr[:3]]
+    hint_cols = [c for c in columns if c not in (code_col, *addr_cols) and HINT_NAME.search(c)][:3]
     id_col = ""
     for col in columns:
         if re.search(r"^(id|num|matric|n_?pens|npens|nss|dossier|ident|code_?pens)", col, re.I) and col != code_col:
             id_col = col
             break
-    return code_col, addr_cols, id_col
+    return code_col, addr_cols, id_col, hint_cols
 
 
 def job_summary(job):
@@ -131,15 +134,15 @@ async def upload(file: UploadFile = File(...), encoding: str = Form("auto")):
     except Exception as e:  # noqa: BLE001
         raise HTTPException(400, f"Lecture impossible : {e}")
     m = matcher()
-    code_col, addr_cols, id_col = guess_columns(t["columns"], t["rows"], m)
+    code_col, addr_cols, id_col, hint_cols = guess_columns(t["columns"], t["rows"], m)
     with connect() as con:
         cur = con.execute(
             "INSERT INTO jobs(name, filename, path, ext, encoding, sheet, language_driver, columns, fields, sheets,"
-            " code_col, addr_cols, id_col, row_count) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            " code_col, addr_cols, id_col, row_count, hint_cols) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (Path(name).stem, name, str(dest), ext, t["encoding"], t.get("sheet", ""), t.get("language_driver", 0),
              json.dumps(t["columns"], ensure_ascii=False), json.dumps(t["fields"]) if t["fields"] else None,
              json.dumps(t["sheets"], ensure_ascii=False), code_col, json.dumps(addr_cols, ensure_ascii=False),
-             id_col, len(t["rows"])))
+             id_col, len(t["rows"]), json.dumps(hint_cols, ensure_ascii=False)))
         job_id = cur.lastrowid
     job = get_job(job_id)
     return {"job": public_job(job), "preview": t["rows"][:15]}
@@ -152,11 +155,13 @@ def reload_file(job_id: int, payload: dict = Body(...)):
     sheet = payload.get("sheet") or job.get("sheet")
     t = read_table(job["path"], enc, sheet)
     m = matcher()
-    code_col, addr_cols, id_col = guess_columns(t["columns"], t["rows"], m)
+    code_col, addr_cols, id_col, hint_cols = guess_columns(t["columns"], t["rows"], m)
     with connect() as con:
-        con.execute("UPDATE jobs SET encoding=?, sheet=?, columns=?, code_col=?, addr_cols=?, id_col=?, row_count=?"
-                    " WHERE id=?", (t["encoding"], t.get("sheet", ""), json.dumps(t["columns"], ensure_ascii=False),
-                                     code_col, json.dumps(addr_cols, ensure_ascii=False), id_col, len(t["rows"]), job_id))
+        con.execute("UPDATE jobs SET encoding=?, sheet=?, columns=?, code_col=?, addr_cols=?, id_col=?, row_count=?,"
+                    " hint_cols=? WHERE id=?", (t["encoding"], t.get("sheet", ""),
+                                                json.dumps(t["columns"], ensure_ascii=False), code_col,
+                                                json.dumps(addr_cols, ensure_ascii=False), id_col, len(t["rows"]),
+                                                json.dumps(hint_cols, ensure_ascii=False), job_id))
     return {"job": public_job(get_job(job_id)), "preview": t["rows"][:15]}
 
 
@@ -214,25 +219,44 @@ def _addr_of(row, addr_cols):
     return " , ".join(p for p in parts if p)
 
 
-def run_analysis(job_id, prog, code_col, addr_cols, id_col):
+def run_analysis(job_id, prog, code_col, addr_cols, id_col, hint_cols):
     job = get_job(job_id)
     t = read_table(job["path"], job["encoding"], job.get("sheet") or None)
     rows = t["rows"]
-    prog["total"] = len(rows)
+    prog["total"] = len(rows) * 2
     m = matcher()
+
+    # pass 1: code + address
+    recs = []
+    for i, r in enumerate(rows):
+        addr = _addr_of(r, addr_cols)
+        code_raw = str(r.get(code_col, "")).strip() if code_col else ""
+        c = m.classify(code_raw, addr)
+        c.update(idx=i, row=r, code_raw=code_raw, address=addr, addr_norm=norm_phrase(addr), hint_info="",
+                 hints={h: hint_value(r.get(h, "")) for h in hint_cols})
+        recs.append(c)
+        if i % 2000 == 0:
+            prog["done"] = i
+
+    # pass 2: learn hint columns from the confirmed records, then use them
+    learned = learn_hints(recs, hint_cols, m) if hint_cols else {}
+    stats = {h: len(v) for h, v in learned.items()}
+    if learned:
+        prog["message"] = "indices appris : " + ", ".join(f"{h} ({n} valeurs)" for h, n in stats.items())
+        for c in recs:
+            apply_hints(c, learned, m)
+
     with connect() as con:
         kept = {r["idx"]: dict(r) for r in con.execute(
             "SELECT idx, final_code, final_wilaya, decided_by, ai_code, ai_conf, ai_reason, geo_lat, geo_lng,"
             " geo_code, geo_label, geo_dist, note FROM rows WHERE job_id=?", (job_id,))}
         con.execute("DELETE FROM rows WHERE job_id=?", (job_id,))
         batch = []
-        for i, r in enumerate(rows):
-            addr = _addr_of(r, addr_cols)
-            code_raw = str(r.get(code_col, "")).strip() if code_col else ""
-            c = m.classify(code_raw, addr)
+        for c in recs:
+            i = c["idx"]
             rec = {
-                "job_id": job_id, "idx": i, "data": json.dumps(r, ensure_ascii=False),
-                "code_raw": code_raw, "address": addr,
+                "job_id": job_id, "idx": i, "data": json.dumps(c["row"], ensure_ascii=False),
+                "code_raw": c["code_raw"], "address": c["address"],
                 "code_norm": c["code_norm"], "code_kind": c["code_kind"], "det_code": c["det_code"],
                 "det_method": c["det_method"], "det_score": c["det_score"],
                 "det_candidates": json.dumps(c["det_candidates"]), "det_keyword": c["det_keyword"],
@@ -240,6 +264,7 @@ def run_analysis(job_id, prog, code_col, addr_cols, id_col):
                 "confidence": c["confidence"], "needs_review": int(c["needs_review"]), "decided_by": "AUTO",
                 "ai_code": "", "ai_conf": None, "ai_reason": "", "geo_lat": None, "geo_lng": None,
                 "geo_code": "", "geo_label": "", "geo_dist": None, "note": "",
+                "addr_norm": c["addr_norm"], "hint_info": c["hint_info"],
             }
             k = kept.get(i)
             if k:
@@ -249,16 +274,22 @@ def run_analysis(job_id, prog, code_col, addr_cols, id_col):
                 if k["decided_by"] in ("MANUEL", "IA", "GEO"):
                     rec.update(final_code=k["final_code"], final_wilaya=k["final_wilaya"],
                                decided_by=k["decided_by"], needs_review=0)
-            batch.append(tuple(rec[c] for c in ROW_COLS))
+            batch.append(tuple(rec[col] for col in ROW_COLS))
             if len(batch) >= 2000:
                 _insert(con, batch)
                 batch = []
-                prog["done"] = i + 1
+                prog["done"] = len(rows) + i
         if batch:
             _insert(con, batch)
-        prog["done"] = len(rows)
-        con.execute("UPDATE jobs SET code_col=?, addr_cols=?, id_col=?, analyzed=1, row_count=? WHERE id=?",
-                    (code_col, json.dumps(addr_cols, ensure_ascii=False), id_col, len(rows), job_id))
+        prog["done"] = prog["total"]
+        con.execute("UPDATE jobs SET code_col=?, addr_cols=?, id_col=?, hint_cols=?, hint_stats=?, analyzed=1,"
+                    " row_count=? WHERE id=?",
+                    (code_col, json.dumps(addr_cols, ensure_ascii=False), id_col,
+                     json.dumps(hint_cols, ensure_ascii=False),
+                     json.dumps({h: {"count": len(v), "values": sorted(
+                         ({"value": k, **x} for k, x in v.items()), key=lambda z: -z["support"])[:60]}
+                         for h, v in learned.items()}, ensure_ascii=False),
+                     len(rows), job_id))
 
 
 def _insert(con, batch):
@@ -271,12 +302,14 @@ def analyze(job_id: int, payload: dict = Body(...)):
     code_col = payload.get("code_col", job["code_col"]) or ""
     addr_cols = payload.get("addr_cols", job["addr_cols"]) or []
     id_col = payload.get("id_col", job["id_col"]) or ""
+    hint_cols = payload.get("hint_cols", job.get("hint_cols") or []) or []
     if not code_col and not addr_cols:
         raise HTTPException(400, "Choisissez au moins la colonne code commune ou une colonne adresse.")
-    for c in [code_col, id_col, *addr_cols]:
+    hint_cols = [h for h in hint_cols if h not in (code_col, id_col, *addr_cols)]
+    for c in [code_col, id_col, *addr_cols, *hint_cols]:
         if c and c not in job["columns"]:
             raise HTTPException(400, f"Colonne inconnue : {c}")
-    return start_task(job_id, "analyse", run_analysis, code_col, addr_cols, id_col)
+    return start_task(job_id, "analyse", run_analysis, code_col, addr_cols, id_col, hint_cols)
 
 
 # ------------------------------------------------------------------ rows / review
@@ -294,7 +327,7 @@ FILTERS = {
 
 @app.get("/api/jobs/{job_id}/rows")
 def rows(job_id: int, view: str = "review", status: str = "", commune: str = "", q: str = "",
-         page: int = 1, size: int = 50):
+         page: int = 1, size: int = 50, sort: str = "idx"):
     _job(job_id)
     where = ["job_id=?", FILTERS.get(view, "1=1")]
     args = [job_id]
@@ -309,10 +342,14 @@ def rows(job_id: int, view: str = "review", status: str = "", commune: str = "",
         args += [f"%{q}%"] * 3
     size = max(10, min(500, size))
     w = " AND ".join(where)
+    grp = ("(SELECT COUNT(*) FROM rows r2 WHERE r2.job_id=rows.job_id AND r2.needs_review=1"
+           " AND r2.addr_norm=rows.addr_norm AND rows.addr_norm<>'')")
+    order = f"{grp} DESC, addr_norm, idx" if sort == "group" else "idx"
     with connect() as con:
         total = con.execute(f"SELECT COUNT(*) FROM rows WHERE {w}", args).fetchone()[0]
         items = [row_to_dict(r) for r in con.execute(
-            f"SELECT * FROM rows WHERE {w} ORDER BY idx LIMIT ? OFFSET ?", args + [size, (page - 1) * size])]
+            f"SELECT *, {grp} AS same_count FROM rows WHERE {w} ORDER BY {order} LIMIT ? OFFSET ?",
+            args + [size, (page - 1) * size])]
     return {"total": total, "page": page, "size": size, "items": items}
 
 
@@ -321,6 +358,19 @@ def decide(job_id: int, payload: dict = Body(...)):
     _job(job_id)
     idxs = [int(i) for i in payload.get("idxs", [])]
     code = (payload.get("code") or "").strip()
+    if payload.get("same_address") and idxs and code != "RESET":
+        # one decision for every undecided record whose address reads the same
+        with connect() as con:
+            q = ",".join("?" * len(idxs))
+            norms = [r[0] for r in con.execute(
+                f"SELECT DISTINCT addr_norm FROM rows WHERE job_id=? AND idx IN ({q}) AND addr_norm<>''",
+                [job_id, *idxs])]
+            if norms:
+                qn = ",".join("?" * len(norms))
+                extra = [r[0] for r in con.execute(
+                    f"SELECT idx FROM rows WHERE job_id=? AND needs_review=1 AND addr_norm IN ({qn})",
+                    [job_id, *norms])]
+                idxs = sorted(set(idxs) | set(extra))
     note = payload.get("note")
     ref = load_reference()
     by_code = {c["code"]: c for c in ref["communes"]}
@@ -391,24 +441,32 @@ def run_ai(job_id, prog, scope, limit):
         rs = [dict(r) for r in con.execute(
             f"SELECT idx, code_raw, address FROM rows WHERE job_id=? AND {cond} AND address<>'' ORDER BY idx LIMIT ?",
             (job_id, limit))]
+    groups = {}
+    for r in rs:
+        groups.setdefault((norm_phrase(r["address"]), norm_code(r["code_raw"])), []).append(r)
+    uniq = list(groups.values())
     prog["total"] = len(rs)
+    prog["message"] = f"{len(uniq)} adresses distinctes pour {len(rs)} lignes"
     bs = max(5, min(80, int(s.get("ai_batch_size") or 40)))
     auto = int(s.get("ai_auto_accept") or 101)
     wil = {c["code"]: c["wilaya"] for c in ref["communes"]}
-    for k in range(0, len(rs), bs):
-        chunk = rs[k:k + bs]
-        items = [{"i": r["idx"], "code_saisi": r["code_raw"], "adresse": r["address"][:300]} for r in chunk]
+    done = 0
+    for k in range(0, len(uniq), bs):
+        chunk = uniq[k:k + bs]
+        items = [{"i": g[0]["idx"], "code_saisi": g[0]["code_raw"], "adresse": g[0]["address"][:300]} for g in chunk]
         res = ai_deepseek.classify_batch(s, ref, kws, items)
         with connect() as con:
-            for r in chunk:
-                a = res.get(r["idx"]) or {"code": "", "conf": 0, "reason": "pas de réponse"}
-                con.execute("UPDATE rows SET ai_code=?, ai_conf=?, ai_reason=? WHERE job_id=? AND idx=?",
-                            (a["code"], a["conf"], a["reason"], job_id, r["idx"]))
-                if a["code"] and a["conf"] >= auto:
-                    con.execute("UPDATE rows SET final_code=?, final_wilaya=?, decided_by='IA', needs_review=0"
-                                " WHERE job_id=? AND idx=? AND decided_by NOT IN ('MANUEL')",
-                                (a["code"], wil[a["code"]], job_id, r["idx"]))
-        prog["done"] = min(len(rs), k + bs)
+            for g in chunk:
+                a_ = res.get(g[0]["idx"]) or {"code": "", "conf": 0, "reason": "pas de réponse"}
+                for r in g:
+                    con.execute("UPDATE rows SET ai_code=?, ai_conf=?, ai_reason=? WHERE job_id=? AND idx=?",
+                                (a_["code"], a_["conf"], a_["reason"], job_id, r["idx"]))
+                    if a_["code"] and a_["conf"] >= auto:
+                        con.execute("UPDATE rows SET final_code=?, final_wilaya=?, decided_by='IA', needs_review=0"
+                                    " WHERE job_id=? AND idx=? AND decided_by NOT IN ('MANUEL')",
+                                    (a_["code"], wil[a_["code"]], job_id, r["idx"]))
+                done += len(g)
+        prog["done"] = done
 
 
 @app.post("/api/jobs/{job_id}/ai")
@@ -495,7 +553,9 @@ def learn(job_id: int, min_support: int = 3, min_purity: float = 0.9):
         t = " " + s["term"] + " "
         s["would_fix"] = sum(1 for p in pend_norm if t in p)
     sugg.sort(key=lambda s: (-s["would_fix"], -s["support"]))
-    return {"suggestions": sugg[:150], "unknown": frequent_unknown_terms(pending, m, 40)}
+    job = get_job(job_id)
+    return {"suggestions": sugg[:150], "unknown": frequent_unknown_terms(pending, m, 40),
+            "hints": job.get("hint_stats") or {}}
 
 
 @app.get("/api/keywords")
@@ -698,6 +758,26 @@ def export(job_id: int, payload: dict = Body(default={})):
             write_excel(p, [(g, xl_cols, rs, text_cols)])
             files.append(p.name)
 
+    # corrections to report back to the source database: every decided record whose code changes
+    id_col = job.get("id_col") or ""
+    corr = []
+    for r in all_rows:
+        if r["needs_review"] or not r["final_code"] or r["final_code"] == r["code_norm"]:
+            continue
+        cc = by_code.get(r["final_code"], {})
+        corr.append({
+            "LIGNE": r["idx"] + 1, "IDENTIFIANT": r["data"].get(id_col, "") if id_col else "",
+            "CODE_SAISI": r["code_raw"], "CODE_CORRIGE": r["final_code"], "NOUVEAU_CODE": cc.get("new_code", ""),
+            "COMMUNE": cc.get("name_fr", ""), "WILAYA": r["final_wilaya"], "ADRESSE": r["address"],
+            "STATUT": r["status"], "DECIDE_PAR": r["decided_by"], "INDICE": r.get("hint_info") or "",
+        })
+    if corr:
+        corr.sort(key=lambda x: (x["CODE_SAISI"], x["CODE_CORRIGE"], x["LIGNE"]))
+        cp = outdir / f"{base}_CORRECTIONS.xlsx"
+        cols = list(corr[0].keys())
+        write_excel(cp, [("Corrections", cols, corr, {"IDENTIFIANT", "CODE_SAISI", "CODE_CORRIGE", "NOUVEAU_CODE"})])
+        files.append(cp.name)
+
     # summary workbook
     summ = job_summary(job)
     sum_rows = []
@@ -719,7 +799,7 @@ def export(job_id: int, payload: dict = Body(default={})):
         for f in files:
             z.write(outdir / f, f)
     files.append(zp.name)
-    return {"files": files, "counts": {g: len(v) for g, v in groups.items()}}
+    return {"files": files, "counts": {g: len(v) for g, v in groups.items()}, "corrections": len(corr)}
 
 
 @app.get("/api/download/{job_id}/{name}")

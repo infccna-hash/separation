@@ -31,6 +31,28 @@ To try it without real data: `python exemples/make_sample.py` creates `exemples/
 New columns added to every output: `NV_WILAYA, NV_CODE, NV_COMMUN, NV_CODOFF` (new code, e.g. 5901), `NV_DAIRA, STATUT, DECIDE_PAR, CONFIANCE`.
 Re-running the analysis keeps every manual / AI / Maps decision.
 
+## Hint columns (big time-saver)
+
+In *Fichier*, tick any extra column that follows where people live: paying post office, bank agency, CCP
+centre… The app learns, from the records where code and address already agree, which value always goes with
+one wilaya (and often one commune), then uses it to:
+
+- settle records that are unknown or in conflict (status `INDICE`);
+- catch default-code errors: code 0301 typed, but the post office says Aflou → sent to review instead of
+  silently filed in Laghouat.
+
+Values shared by both wilayas are ignored automatically. The learned values are listed in
+*Mots-clés & apprentissage → Indices appris*. On the sample file (simulated post office column), the review list
+went from 157 to 9 rows and wrong-wilaya errors from 6 to 2; real gains depend on your column.
+
+## Faster review
+
+- Review rows are sorted by how many share the same address; one decision can apply to all of them
+  (*+ adresses identiques*, on by default).
+- DeepSeek is called once per distinct address, not once per row.
+- Export adds `*_CORRECTIONS.xlsx`: every record whose code must change in the source database
+  (ID, typed code, corrected code, new 59xx code, commune, reason).
+
 ## How a record is decided
 
 | Status | Meaning | Goes to |
@@ -42,6 +64,7 @@ Re-running the analysis keeps every manual / AI / Maps decision.
 | CONFLIT | code and address point to different wilayas | À vérifier |
 | INCONNU | nothing usable | À vérifier |
 | HORS_WILAYA | code of another wilaya (e.g. 17xx) and no local commune in the address | Hors wilaya |
+| INDICE | settled by a learned hint column | its wilaya |
 
 A code of another wilaya whose address names a Laghouat/Aflou commune becomes CONFLIT. A keyword that
 contradicts the typed code across wilayas also gives CONFLIT (flagged, not silently overridden) — a wave of

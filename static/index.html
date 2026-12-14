@@ -91,6 +91,10 @@
       <div class="lbl">Colonnes <b>adresse</b> (plusieurs possibles : adresse, commune, lieu de résidence…)</div>
       <div id="mapAddr" class="checks"></div>
     </div>
+    <div class="field">
+      <div class="lbl">Colonnes <b>indices</b> (facultatif : bureau de poste, agence payeuse, CCP…). L'app apprend dans vos dossiers confirmés quelle valeur va avec quelle commune, puis s'en sert pour trancher les cas douteux et repérer les codes par défaut erronés.</div>
+      <div id="mapHint" class="checks"></div>
+    </div>
     <div class="scroll"><table class="tbl" id="previewTable"></table></div>
     <div class="actions">
       <button class="primary" id="btnAnalyze">Lancer l'analyse</button>
@@ -114,6 +118,7 @@
           <li><b>ADRESSE SEULE</b> : code absent ou invalide, la commune vient de l'adresse.</li>
           <li><b>CONFLIT</b> : code et adresse pointent vers des wilayas différentes → à vérifier.</li>
           <li><b>INCONNU</b> : rien d'exploitable → à vérifier.</li>
+          <li><b>INDICE</b> : tranché par une colonne indice (bureau de poste…) apprise dans vos dossiers confirmés.</li>
           <li><b>HORS WILAYA</b> : code d'une autre wilaya (ex. 17xx) et l'adresse ne cite aucune commune de Laghouat / Aflou. Si l'adresse en cite une, la ligne passe en CONFLIT.</li>
         </ul></details>
     </div>
@@ -170,6 +175,7 @@
       <span id="selCount">0 sélectionné</span>
       <select id="bulkCode"></select>
       <button id="btnBulk">Affecter à la sélection</button>
+      <label class="inline" title="Appliquer la même décision à toutes les lignes à vérifier qui ont la même adresse"><input type="checkbox" id="sameAddr" checked> + adresses identiques</label>
       <span class="grow"></span>
       <button id="btnAcceptAI" class="ghost">Accepter toutes les suggestions IA ≥ <input id="aiMin" type="number" value="80" min="0" max="100"> %</button>
       <button id="btnAcceptGeo" class="ghost">Accepter toutes les suggestions Maps</button>
@@ -209,6 +215,9 @@
       </div>
       <div class="scroll short"><table class="tbl compact" id="learnTable"></table></div>
       <div class="actions"><button class="primary" id="btnAddLearned">Ajouter la sélection et relancer l'analyse</button></div>
+      <h2 class="mt">Indices appris</h2>
+      <p class="muted">Valeurs des colonnes indices qui vont presque toujours avec une wilaya (et parfois une commune), apprises dans les dossiers confirmés.</p>
+      <div class="scroll short"><table class="tbl compact" id="hintTable"></table></div>
       <h2 class="mt">Mots fréquents dans les cas à vérifier</h2>
       <p class="muted">Si l'un de ces mots désigne un lieu connu, rattachez-le à sa commune.</p>
       <div id="unknownTerms" class="chips"></div>
@@ -229,7 +238,7 @@
 <section id="tab-export" class="tab">
   <div class="card narrow">
     <h2>Exporter</h2>
-    <p class="muted">Un fichier par wilaya (Aflou, Laghouat), un fichier « À vérifier », un fichier « Hors wilaya » et un rapport Excel. Les colonnes d'origine sont conservées, avec en plus : NV_WILAYA, NV_CODE, NV_COMMUN, NV_CODOFF (nouveau code 59xx), NV_DAIRA, STATUT, DECIDE_PAR, CONFIANCE.</p>
+    <p class="muted">Un fichier par wilaya (Aflou, Laghouat), un fichier « À vérifier », un fichier « Hors wilaya », un rapport Excel et un fichier CORRECTIONS (les codes à corriger dans la base d’origine). Les colonnes d'origine sont conservées, avec en plus : NV_WILAYA, NV_CODE, NV_COMMUN, NV_CODOFF (nouveau code 59xx), NV_DAIRA, STATUT, DECIDE_PAR, CONFIANCE.</p>
     <div class="checks">
       <label><input type="checkbox" id="xDbf" checked> DBF (même structure et encodage que l'original)</label>
       <label><input type="checkbox" id="xXlsx" checked> Excel</label>

@@ -71,8 +71,15 @@ def make_row(n):
         c = "1701"                              # moved to Djelfa
     elif rr < 0.30:
         c = c[1:]                               # typed without leading zero
+    # paying post office (simulated): usually the commune's own office, sometimes the main office of the new wilaya
+    rb = random.random()
+    seat = "AFLOU" if w == "AFLOU" else "LAGHOUAT"
+    bureau = "" if rb < 0.05 else (f"BP {seat}" if rb < 0.25 else f"BP {fr.upper()}")
+    if random.random() < 0.3:
+        bureau = bureau.replace("BP ", "B.P ").title()      # inconsistent typing, like real files
     return {
         "NUM_PENS": f"{3000000 + n:09d}",
+        "BUREAU": bureau,
         "NOM": random.choice(NOMS), "PRENOM": random.choice(PRENOMS),
         "DATE_NAIS": f"19{random.randint(40, 66)}{random.randint(1, 12):02d}{random.randint(1, 28):02d}",
         "CODE_COM": c, "ADRESSE": adr[:80],
@@ -91,6 +98,7 @@ def main(n=3000):
         {"name": "CODE_COM", "type": "C", "length": 4, "decimal": 0},
         {"name": "ADRESSE", "type": "C", "length": 80, "decimal": 0},
         {"name": "MONTANT", "type": "N", "length": 10, "decimal": 2},
+        {"name": "BUREAU", "type": "C", "length": 30, "decimal": 0},
     ]
     write_dbf(HERE / "exemple_pensions.dbf", fields, rows, encoding="cp1256")
     cols = [f["name"] for f in fields]
