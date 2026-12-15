@@ -29,6 +29,8 @@ DEFAULT_SETTINGS = {
     "geo_provider": "nominatim",
     "geo_max_km": 45,
     "geo_auto_accept": False,
+    "addr_max": 50,           # address item of the WinDev application
+    "ville_max": 15,          # city item of the WinDev application
 }
 
 ROW_COLS = [
@@ -36,7 +38,7 @@ ROW_COLS = [
     "code_norm", "code_kind", "det_code", "det_method", "det_score", "det_candidates", "det_keyword",
     "status", "final_code", "final_wilaya", "confidence", "needs_review", "decided_by",
     "ai_code", "ai_conf", "ai_reason", "geo_lat", "geo_lng", "geo_code", "geo_label", "geo_dist", "note",
-    "addr_norm", "hint_info", "decided_user", "hint_code", "hint_wilaya",
+    "addr_norm", "hint_info", "decided_user", "hint_code", "hint_wilaya", "addr_edit", "addr_edit_user",
 ]
 
 
@@ -81,6 +83,7 @@ def init_db():
         for table, col, typ in (("rows", "addr_norm", "TEXT"), ("rows", "hint_info", "TEXT"),
                                 ("rows", "decided_user", "TEXT"), ("rows", "decided_at", "TEXT"),
                                 ("rows", "hint_code", "TEXT"), ("rows", "hint_wilaya", "TEXT"),
+                                ("rows", "addr_edit", "TEXT"), ("rows", "addr_edit_user", "TEXT"),
                                 ("rows", "claimed_by", "TEXT"), ("rows", "claimed_at", "REAL"),
                                 ("jobs", "hint_cols", "TEXT"), ("jobs", "hint_stats", "TEXT"),
                                 ("jobs", "verify_open", "INTEGER DEFAULT 0"),

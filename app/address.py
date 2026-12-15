@@ -44,6 +44,7 @@ class AddressFitter:
         self.drop_commune = drop_commune
         self.weak = set(matcher.weak)
         self.wilaya_of = matcher.wilaya_of
+        self.fuzzy = matcher._fuzzy               # same spelling tolerance as the analysis (Afflou, ALOU…)
         self.by_first = defaultdict(list)
         for sub, code in matcher.phrase_list:            # longest first
             self.by_first[sub[0]].append((sub, code))
@@ -64,6 +65,17 @@ class AddressFitter:
         for sub, code in self.by_first.get(norms[k], ()):
             if tuple(norms[k:k + len(sub)]) == sub:
                 return len(sub), code
+        # misspelled name: two words, then one word, compared like the analysis does
+        for n in (2, 1):
+            words = norms[k:k + n]
+            if len(words) < n or any(w.isdigit() or len(w) < 3 for w in words):
+                continue
+            text = " ".join(words)
+            if len(text) < 4:
+                continue
+            r = self.fuzzy(text)
+            if r:
+                return n, r[0]
         return None
 
     def _parts(self, seq):

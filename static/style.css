@@ -207,3 +207,7 @@ button.chip:hover { border-color: var(--accent); background: var(--accent-soft);
 
 .tbl th.sel-hint { background: var(--accent-soft); color: var(--accent); }
 .bulk label.inline { color: var(--ink); font-size: 13px; }
+
+.addrfix { margin-top: 4px; }
+.addrfix input { width: 100%; font-size: 12px; padding: 3px 6px; }
+.addrfix input.edited { border-color: var(--accent); background: var(--accent-soft); }

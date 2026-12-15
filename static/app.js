@@ -280,6 +280,7 @@ const loadRows = safe(async () => {
   if (!S.job?.analyzed) { $("#rowsTable").innerHTML = `<tr><td class="muted">Lancez d'abord l'analyse.</td></tr>`; return; }
   const q = new URLSearchParams({ view: S.view, status: $("#fStatus").value, commune: $("#fCommune").value, q: $("#fSearch").value, page: S.page, size: S.size, sort: S.view === "review" ? "group" : "idx" });
   const d = await api(`/api/jobs/${S.job.id}/rows?${q}`);
+  S.addrMax = d.addr_max || 50;
   const pages = Math.max(1, Math.ceil(d.total / d.size));
   if (S.page > pages) { S.page = pages; return loadRows(); }
   $("#pageInfo").textContent = `${fmt(d.total)} lignes · page ${S.page} / ${pages}`;
@@ -292,6 +293,12 @@ const loadRows = safe(async () => {
   $("#selAll").addEventListener("change", (e) => { $$(".rsel").forEach((c) => { c.checked = e.target.checked; c.checked ? S.selected.add(+c.value) : S.selected.delete(+c.value); }); updateSel(); });
   $$(".rsel").forEach((c) => c.addEventListener("change", () => { c.checked ? S.selected.add(+c.value) : S.selected.delete(+c.value); updateSel(); }));
   $$("select.dec").forEach((s) => s.addEventListener("change", () => decide([+s.dataset.idx], s.value)));
+  $$(".addrIn").forEach((inp) => inp.addEventListener("change", safe(async () => {
+    const r = await api(`/api/jobs/${S.job.id}/address`, { method: "POST", json: { idx: +inp.dataset.idx, address: inp.value } });
+    inp.value = r.address || "";
+    inp.classList.toggle("edited", !!r.address);
+    toast(r.address ? "Adresse corrigée enregistrée" : "Correction d'adresse retirée");
+  })));
   $$("button[data-acc]").forEach((b) => b.addEventListener("click", () => decide([+b.dataset.idx], b.dataset.acc)));
 });
 
@@ -319,7 +326,8 @@ function rowHtml(r) {
     <td class="mono">${r.idx + 1}</td>
     ${idCol ? `<td class="mono">${esc(r.data[idCol])}</td>` : ""}
     <td class="mono">${esc(r.code_raw) || '<span class="muted">vide</span>'}</td>
-    <td class="addr" dir="auto">${esc(r.address) || '<span class="muted">vide</span>'} <a class="maplink" href="${gm}" target="_blank" rel="noopener" title="Voir sur Google Maps">↗</a>${r.same_count > 1 ? ` <span class="b st" title="Lignes à vérifier avec la même adresse">×${r.same_count}</span>` : ""}</td>
+    <td class="addr" dir="auto">${esc(r.address) || '<span class="muted">vide</span>'} <a class="maplink" href="${gm}" target="_blank" rel="noopener" title="Voir sur Google Maps">↗</a>${r.same_count > 1 ? ` <span class="b st" title="Lignes à vérifier avec la même adresse">×${r.same_count}</span>` : ""}
+      <div class="addrfix"><input class="addrIn${r.addr_edit ? " edited" : ""}" data-idx="${r.idx}" dir="auto" maxlength="${S.addrMax || 50}" value="${esc(r.addr_edit || "")}" placeholder="corriger l'adresse (${S.addrMax || 50} car. max)" title="${r.addr_edit_user ? "corrigée par " + esc(r.addr_edit_user) : "laisser vide = adresse ajustée automatiquement"}"></div></td>
     <td><span class="b st">${STATUS_LABEL[r.status] || r.status}</span></td>
     <td>${cand}</td>
     <td>${sugg || '<span class="muted small">—</span>'}</td>
@@ -453,7 +461,7 @@ function showExport(d) {
   $("#exportResult").innerHTML = `<p>${Object.entries(d.counts).map(([k, v]) => `<span class="b ${k}">${WIL_LABEL[k]} ${fmt(v)}</span>`).join(" ")}</p>
     ${d.corrections ? `<p class="muted small">${fmt(d.corrections)} codes à corriger dans la base d'origine : voir le fichier CORRECTIONS.</p>` : ""}
     ${d.counts.A_VERIFIER ? `<p class="muted small">${fmt(d.counts.A_VERIFIER)} lignes restent à vérifier : elles sont dans le fichier A_VERIFIER, pas dans les fichiers des wilayas.</p>` : ""}
-    ${fit.source ? `<p class="muted small">Adresses (colonne ${esc(fit.source)}) : ${fmt(fit.changed)} ajustées pour tenir en ${fit.address_len} caractères${fit.truncated ? `, dont <b>${fmt(fit.truncated)} coupées</b> — à relire dans le RAPPORT, feuille « Adresses coupées »` : ""}. Villes en ${fit.ville_len} caractères${fit.villes_from_data ? ` (orthographe reprise du fichier pour ${fit.villes_from_data} communes)` : ""}.</p>` : ""}
+    ${fit.source ? `<p class="muted small">Adresses (colonne ${esc(fit.source)}) : ${fmt(fit.changed)} ajustées pour tenir en ${fit.address_len} caractères${fit.truncated ? `, dont <b>${fmt(fit.truncated)} coupées</b> — à relire dans le RAPPORT, feuille « Adresses coupées »` : ""}. ${fit.edited ? `${fmt(fit.edited)} adresses corrigées à la main. ` : ""}${fit.edits_not_sent ? `<b class="b rev" style="white-space:normal">Indiquez la rubrique adresse : ${fmt(fit.edits_not_sent)} adresses corrigées ne partiraient pas vers l'application.</b> ` : ""}Villes en ${fit.ville_len} caractères${fit.villes_from_data ? ` (orthographe reprise du fichier pour ${fit.villes_from_data} communes)` : ""}.</p>` : ""}
     ${wd ? (wd.error ? `<p class="b rev" style="white-space:normal">${esc(wd.error)}</p>` :
       `<p class="muted small">WinDev : ${fmt(wd.applied)} corrections pour ${esc(wd.table)}.${esc(wd.code_field)} (clé ${esc(wd.key)}${wd.key_numeric ? ", numérique" : ""})${wd.skipped_keys ? ` · <b>${fmt(wd.skipped_keys)} exclues</b> : clé vide ou en double` : ""}.</p>`) : ""}
     <div class="files">${d.files.map((f) => `<a href="/api/download/${S.job.id}/${encodeURIComponent(f)}" download><span>${esc(f)}</span><span>Télécharger ↓</span></a>`).join("")}</div>`;
@@ -469,7 +477,7 @@ function fillWindev() {
   $("#wdTable").value = saved.table || "";
   $("#wdWil").value = saved.wilaya_field || "";
   $("#wdAddr").value = saved.address_field ?? ((S.job.addr_cols || [])[0] || "");
-  $("#wdAddrLen").value = saved.address_len || 50;
+  $("#wdAddrLen").value = saved.address_len || S.addrMax || 50;
   $("#wdVille").value = saved.ville_field || "";
   $("#wdVilleLen").value = saved.ville_len || 15;
   $("#wdDropCommune").checked = !!saved.drop_commune;
@@ -528,14 +536,15 @@ const loadSettings = safe(async () => {
   const s = await api("/api/settings");
   $("#sDsKey").value = s.deepseek_api_key; $("#sDsModel").value = s.deepseek_model; $("#sDsUrl").value = s.deepseek_base_url;
   $("#sDsBatch").value = s.ai_batch_size; $("#sDsAuto").value = s.ai_auto_accept;
-  $("#sGKey").value = s.google_api_key; $("#sGKm").value = s.geo_max_km; $("#sGAuto").checked = !!s.geo_auto_accept;
+  $("#sGKey").value = s.google_api_key;
+  $("#sAddrMax").value = s.addr_max || 50; $("#sVilleMax").value = s.ville_max || 15; $("#sGKm").value = s.geo_max_km; $("#sGAuto").checked = !!s.geo_auto_accept;
   $("#sGProv").value = s.geo_provider || "nominatim";
 });
 async function saveSettings() {
   await api("/api/settings", { method: "PUT", json: {
     deepseek_api_key: $("#sDsKey").value, deepseek_model: $("#sDsModel").value.trim(), deepseek_base_url: $("#sDsUrl").value.trim(),
     ai_batch_size: +$("#sDsBatch").value, ai_auto_accept: +$("#sDsAuto").value,
-    google_api_key: $("#sGKey").value, geo_max_km: +$("#sGKm").value, geo_auto_accept: $("#sGAuto").checked,
+    google_api_key: $("#sGKey").value, addr_max: +$("#sAddrMax").value || 50, ville_max: +$("#sVilleMax").value || 15, geo_max_km: +$("#sGKm").value, geo_auto_accept: $("#sGAuto").checked,
     geo_provider: $("#sGProv").value } });
 }
 $("#btnSaveSettings").addEventListener("click", safe(async () => { await saveSettings(); await loadSettings(); $("#setSaved").textContent = "Enregistré ✓"; toast("Paramètres enregistrés"); }));
@@ -656,7 +665,7 @@ const loadStats = safe(async () => {
   $("#stTable").innerHTML = us.length ? `<thead><tr>
       <th>Vérificateur</th><th title="Décisions jugées justes sur les décisions contrôlées">Qualité</th><th>Décisions</th><th>Contrôles faits</th>
       <th>Temps médian</th><th>&lt; 3 s</th><th>Passés</th><th>Annulés</th><th>Corrigé par admin</th><th>Arbitrages</th>
-      <th>Accord adresse</th><th>Accord IA</th><th>Accord indice</th><th>Alertes</th></tr></thead><tbody>` +
+      <th>Adresses corrigées</th><th>Accord adresse</th><th>Accord IA</th><th>Accord indice</th><th>Alertes</th></tr></thead><tbody>` +
     us.map((x) => `<tr${x.role === "admin" ? ' class="muted"' : ""}>
       <td><b>${esc(x.display)}</b><div class="who">${esc(x.user)}${x.role === "admin" && x.user !== "admin" ? " · admin" : ""}${x.last ? " · " + esc(x.last.slice(0, 16)) : ""}</div></td>
       <td>${x.quality !== null ? pctCell(x.quality, x.q_n) : `<span class="muted small">${x.q_n ? `${x.q_n} contrôle${x.q_n > 1 ? "s" : ""}, pas assez` : "pas encore contrôlé"}</span>`}${x.q_wait ? `<div class="who">${x.q_wait} en arbitrage</div>` : ""}</td>
@@ -668,6 +677,7 @@ const loadStats = safe(async () => {
       <td>${x.undo_pct ?? "—"}${x.undo_pct !== null ? " %" : ""}</td>
       <td>${x.overturned ? `${x.overturned} <span class="muted small">(${x.overturn_pct} %)</span>` : "0"}</td>
       <td>${x.arb_won || x.arb_lost ? `${x.arb_won} / ${x.arb_lost}` : "—"}</td>
+      <td>${fmt(x.addr_edits || 0)}</td>
       <td>${x.coherence.addr.pct ?? "—"}${x.coherence.addr.pct !== null ? ` % <span class="muted small">(${x.coherence.addr.n})</span>` : ""}</td>
       <td>${x.coherence.ai.pct ?? "—"}${x.coherence.ai.pct !== null ? ` % <span class="muted small">(${x.coherence.ai.n})</span>` : ""}</td>
       <td>${x.coherence.hint.pct ?? "—"}${x.coherence.hint.pct !== null ? ` % <span class="muted small">(${x.coherence.hint.n})</span>` : ""}</td>

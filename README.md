@@ -33,6 +33,16 @@ How verification is shared:
 - "Je ne sais pas" passes a record without blocking it for colleagues; each verifier can undo their own decisions.
 - Every decision is logged (who, when, before/after) and exported in column `VERIF_PAR`. The *Équipe* tab shows progress per verifier.
 
+### Correcting the address
+
+Verifiers (and the administrator, in *Vérification*) can correct the address, not only choose the commune. The
+verification screen shows the original address and, below it, an editable **"Adresse à enregistrer dans
+l'application"**, pre-filled with the cleaned version, with a live counter against the application's limit (50 by
+default, in *Paramètres*). Typing a commune name in it moves that commune to the first proposal. A corrected
+address applies to every record with the same address when that box is ticked, goes with the decision on undo,
+survives re-analysis, and wins over the automatic fitting in `NV_ADRESSE` and in the WinDev files (set
+*Rubrique adresse* in *Export*). The statistics count corrected addresses per verifier.
+
 ### Statistics and quality control (*Statistiques* tab)
 
 Quality is measured without an answer key, by **blind double-check**: a share of each verifier's decisions

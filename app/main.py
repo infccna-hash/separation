@@ -344,7 +344,8 @@ def run_analysis(job_id, prog, code_col, addr_cols, id_col, hint_cols):
     with connect() as con:
         kept = {r["idx"]: dict(r) for r in con.execute(
             "SELECT idx, final_code, final_wilaya, decided_by, ai_code, ai_conf, ai_reason, geo_lat, geo_lng,"
-            " geo_code, geo_label, geo_dist, note, decided_user FROM rows WHERE job_id=?", (job_id,))}
+            " geo_code, geo_label, geo_dist, note, decided_user, addr_edit, addr_edit_user FROM rows WHERE job_id=?",
+            (job_id,))}
         con.execute("DELETE FROM rows WHERE job_id=?", (job_id,))
         batch = []
         for c in recs:
@@ -360,12 +361,12 @@ def run_analysis(job_id, prog, code_col, addr_cols, id_col, hint_cols):
                 "ai_code": "", "ai_conf": None, "ai_reason": "", "geo_lat": None, "geo_lng": None,
                 "geo_code": "", "geo_label": "", "geo_dist": None, "note": "",
                 "addr_norm": c["addr_norm"], "hint_info": c["hint_info"], "decided_user": "",
-                "hint_code": c["hint_code"], "hint_wilaya": c["hint_wilaya"],
+                "hint_code": c["hint_code"], "hint_wilaya": c["hint_wilaya"], "addr_edit": None, "addr_edit_user": None,
             }
             k = kept.get(i)
             if k:
                 for f in ("ai_code", "ai_conf", "ai_reason", "geo_lat", "geo_lng", "geo_code", "geo_label",
-                          "geo_dist", "note"):
+                          "geo_dist", "note", "addr_edit", "addr_edit_user"):
                     rec[f] = k[f] if k[f] is not None else rec[f]
                 if k["decided_by"] in ("MANUEL", "IA", "GEO"):
                     rec.update(final_code=k["final_code"], final_wilaya=k["final_wilaya"],
@@ -447,7 +448,7 @@ def rows(job_id: int, view: str = "review", status: str = "", commune: str = "",
         items = [row_to_dict(r) for r in con.execute(
             f"SELECT *, {grp} AS same_count FROM rows WHERE {w} ORDER BY {order} LIMIT ? OFFSET ?",
             args + [size, (page - 1) * size])]
-    return {"total": total, "page": page, "size": size, "items": items}
+    return {"total": total, "page": page, "size": size, "items": items, "addr_max": _addr_max()}
 
 
 @app.post("/api/jobs/{job_id}/decide")
@@ -494,6 +495,22 @@ def decide(job_id: int, request: Request, payload: dict = Body(...)):
                         " WHERE job_id=? AND idx=? AND agree_wilaya=0 AND arbiter IS NULL",
                         (who(request), code, wil, job_id, i))
     return {"updated": len(idxs)}
+
+
+@app.post("/api/jobs/{job_id}/address")
+def set_address(job_id: int, request: Request, payload: dict = Body(...)):
+    _job(job_id)
+    idx = int(payload.get("idx", -1))
+    raw = payload.get("address")
+    new_addr = _clean_edit(raw, _addr_max()) if raw not in (None, "") else None
+    with connect() as con:
+        n = con.execute("UPDATE rows SET addr_edit=?, addr_edit_user=? WHERE job_id=? AND idx=?",
+                        (new_addr, who(request) if new_addr else None, job_id, idx)).rowcount
+        if n:
+            auth.audit(con, job_id, idx, who(request), "address", addr=new_addr or "")
+    if not n:
+        raise HTTPException(404, "Ligne introuvable.")
+    return {"ok": True, "address": new_addr}
 
 
 @app.post("/api/jobs/{job_id}/accept")
@@ -839,8 +856,9 @@ def run_export(job_id, prog, payload):
 
     # address and city fitted to the WinDev application's field sizes
     wd_opts = payload.get("windev") or {}
-    addr_len = max(10, min(254, int(wd_opts.get("address_len") or 50)))
-    ville_len = max(5, min(254, int(wd_opts.get("ville_len") or 15)))
+    settings = load_settings()
+    addr_len = max(10, min(254, int(wd_opts.get("address_len") or settings.get("addr_max") or 50)))
+    ville_len = max(5, min(254, int(wd_opts.get("ville_len") or settings.get("ville_max") or 15)))
     cols = job["columns"]
     addr_src = wd_opts.get("address_field") if wd_opts.get("address_field") in cols else \
         ((job.get("addr_cols") or [""])[0] if job.get("addr_cols") else "")
@@ -860,7 +878,11 @@ def run_export(job_id, prog, payload):
     for r in all_rows:
         src = str(r["data"].get(addr_src, "")) if addr_src else ""
         decided = r["final_code"] and not r["needs_review"]
-        if decided:
+        if r.get("addr_edit"):
+            a, cut_ = r["addr_edit"][:addr_len], len(r["addr_edit"]) > addr_len
+            info = {"changed": a != src.strip(), "truncated": cut_, "steps": ["saisie"]}
+            fit_stats["edited"] = fit_stats.get("edited", 0) + 1
+        elif decided:
             a, info = fitter.fit(src, r["final_code"])
         else:
             a, info = fitter.fit(src, "")
@@ -943,6 +965,8 @@ def run_export(job_id, prog, payload):
         src_ville = str(r["data"].get(ville_src, "")).strip() if ville_src else None
         code_changes = r["final_code"] != r["code_norm"]
         addr_changes = want_addr and r["nv_adresse"] != src_addr
+        if r.get("addr_edit") and not want_addr:
+            fit_stats["edits_not_sent"] = fit_stats.get("edits_not_sent", 0) + 1
         ville_changes = want_ville and (src_ville is None or r["nv_ville"] != src_ville)
         if not (code_changes or addr_changes or ville_changes):
             continue
@@ -1080,9 +1104,34 @@ def v_jobs(request: Request):
     return out
 
 
-def _v_item(r, id_col):
+def _addr_col(job):
+    """The address column that goes back to the application's address item."""
+    return (job.get("addr_cols") or [""])[0] if job.get("addr_cols") else ""
+
+
+def _addr_max():
+    return max(10, min(254, int(load_settings().get("addr_max") or 50)))
+
+
+def _clean_edit(value, max_len):
+    """A corrected address typed by a person: one line, no control characters, within the item size."""
+    if value is None:
+        return None
+    v = re.sub(r"\s+", " ", re.sub(r"[\x00-\x1f\x7f]", " ", str(value))).strip()
+    if len(v) > max_len:
+        raise HTTPException(400, f"Adresse trop longue : {len(v)} caractères (maximum {max_len}).")
+    return v
+
+
+def _v_item(r, id_col, addr_col="", fitter=None, addr_max=50):
     d = row_to_dict(r)
+    app_addr = str(d["data"].get(addr_col, "")) if addr_col else d["address"]
+    best = (d["det_candidates"][0][0] if d["det_candidates"] else "") or d["code_norm"] or ""
+    suggest = d.get("addr_edit") if (d.get("addr_edit") and not d.get("needs_review")) else None
+    if suggest is None:
+        suggest = fitter.fit(app_addr, best)[0] if fitter else app_addr[:addr_max]
     return {
+        "addr_app": app_addr, "addr_suggest": suggest, "addr_max": addr_max, "addr_col": addr_col,
         "idx": d["idx"], "ident": d["data"].get(id_col, "") if id_col else "", "code_raw": d["code_raw"],
         "code_norm": d["code_norm"], "address": d["address"], "status": d["status"], "candidates": d["det_candidates"],
         "keyword": d["det_keyword"], "hint": d.get("hint_info") or "",
@@ -1127,7 +1176,17 @@ def v_next(job_id: int, request: Request, n: int = 5):
             con.execute("UPDATE rows SET claimed_by=?, claimed_at=? WHERE job_id=? AND idx=?", (me, now, job_id, r["idx"]))
         left = con.execute(f"SELECT COUNT(*) FROM rows WHERE job_id=? AND needs_review=1{sc}{NOT_DIS}",
                            [job_id, *args]).fetchone()[0]
-    return {"items": [_v_item(r, job.get("id_col")) for r in items], "remaining": left}
+    amax = _addr_max()
+    fitter = AddressFitter(matcher(), amax)
+    return {"items": [_v_item(r, job.get("id_col"), _addr_col(job), fitter, amax) for r in items],
+            "remaining": left, "addr_max": amax}
+
+
+@app.get("/api/v/detect")
+def v_detect(text: str = ""):
+    """Which commune a corrected address names — lets the verification screen update its proposals."""
+    d = matcher().detect(text[:300])
+    return {"code": d["code"], "score": d["score"], "candidates": d["candidates"]}
 
 
 @app.post("/api/v/jobs/{job_id}/decide")
@@ -1160,13 +1219,17 @@ def v_decide(job_id: int, request: Request, payload: dict = Body(...)):
             fc, fw = code, wil_of[code]
         else:
             raise HTTPException(400, "Commune inconnue.")
+        new_addr = _clean_edit(payload.get("address"), _addr_max())
         if is_qc:
+            if new_addr and not r["addr_edit"]:          # a check may also fix the address; a first fix is kept
+                con.execute("UPDATE rows SET addr_edit=?, addr_edit_user=? WHERE job_id=? AND idx=?",
+                            (new_addr, me, job_id, idx))
             agree_w = int(fw == r["final_wilaya"])
             agree_c = int(fw == r["final_wilaya"] and fc == r["final_code"])
             con.execute("INSERT INTO qc_checks(job_id, idx, first_user, first_code, first_wilaya, second_user,"
                         " second_code, second_wilaya, agree_wilaya, agree_commune) VALUES(?,?,?,?,?,?,?,?,?,?)",
                         (job_id, idx, r["decided_user"], r["final_code"], r["final_wilaya"], me, fc, fw, agree_w, agree_c))
-            auth.audit(con, job_id, idx, me, "qc", fc, fw, dict(r), secs)
+            auth.audit(con, job_id, idx, me, "qc", fc, fw, dict(r), secs, new_addr)
             if agree_w:
                 con.execute("UPDATE rows SET qc_pending=0, claimed_by=NULL WHERE job_id=? AND idx=?", (job_id, idx))
             else:
@@ -1188,8 +1251,11 @@ def v_decide(job_id: int, request: Request, payload: dict = Body(...)):
             con.execute("UPDATE rows SET final_code=?, final_wilaya=?, decided_by='MANUEL', needs_review=0,"
                         " confidence=100, decided_user=?, decided_at=CURRENT_TIMESTAMP, claimed_by=NULL, qc_pending=?"
                         " WHERE job_id=? AND idx=?", (fc, fw, me, control, job_id, t["idx"]))
+            if new_addr:     # the same corrected address for every record that had the same address
+                con.execute("UPDATE rows SET addr_edit=?, addr_edit_user=? WHERE job_id=? AND idx=?",
+                            (new_addr, me, job_id, t["idx"]))
             auth.audit(con, job_id, t["idx"], me, "decide" if k == 0 else "decide_same", fc, fw, dict(t),
-                       secs if k == 0 else None)
+                       secs if k == 0 else None, new_addr)
     return {"updated": len(targets)}
 
 
@@ -1199,7 +1265,7 @@ def v_mine(job_id: int, request: Request):
     me = request.state.user["username"]
     with connect() as con:
         rs = [dict(r) for r in con.execute(
-            "SELECT a.idx, a.code, a.wilaya, a.at, r.address FROM audit a JOIN rows r ON r.job_id=a.job_id AND r.idx=a.idx"
+            "SELECT a.idx, a.code, a.wilaya, a.at, COALESCE(NULLIF(r.addr_edit,''), r.address) AS address FROM audit a JOIN rows r ON r.job_id=a.job_id AND r.idx=a.idx"
             " WHERE a.job_id=? AND a.user=? AND a.action='decide' AND r.decided_user=? AND r.needs_review=0"
             " ORDER BY a.id DESC LIMIT 15", (job_id, me, me))]
     seen, out = set(), []
@@ -1222,6 +1288,8 @@ def v_undo(job_id: int, request: Request, payload: dict = Body(...)):
             raise HTTPException(409, "Vous ne pouvez annuler que vos propres décisions.")
         a = con.execute("SELECT * FROM audit WHERE job_id=? AND idx=? AND user=? AND action='decide' ORDER BY id DESC LIMIT 1",
                         (job_id, idx, me)).fetchone()
+        con.execute("UPDATE rows SET addr_edit=NULL, addr_edit_user=NULL WHERE job_id=? AND idx=? AND addr_edit_user=?",
+                    (job_id, idx, me))
         con.execute("UPDATE rows SET final_code=?, final_wilaya=?, decided_by='AUTO', needs_review=1, decided_user='',"
                     " qc_pending=0 WHERE job_id=? AND idx=?",
                     ((a["prev_code"] if a else "") or "", (a["prev_wilaya"] if a else "") or "", job_id, idx))
@@ -1271,7 +1339,7 @@ def stats_users(job_id: int = 0):
         return per.setdefault(name, {
             "user": name, "display": users.get(name, {}).get("display") or name,
             "role": users.get(name, {}).get("role", "admin" if name == "local" else "verif"),
-            "decisions": 0, "grouped": 0, "checks_done": 0, "skips": 0, "undos": 0, "hors": 0,
+            "decisions": 0, "grouped": 0, "checks_done": 0, "skips": 0, "undos": 0, "hors": 0, "addr_edits": 0,
             "_secs": [], "_coh": {"code": [0, 0], "addr": [0, 0], "ai": [0, 0], "hint": [0, 0]},
             "days": {}, "overturned": 0, "last": None,
         })
@@ -1283,6 +1351,8 @@ def stats_users(job_id: int = 0):
         x["last"] = a["at"]
         if act in ("decide", "decide_same", "qc"):
             x["days"][day] = x["days"].get(day, 0) + 1
+        if act in ("decide", "qc", "address") and a.get("addr"):
+            x["addr_edits"] += 1
         if act == "decide":
             x["decisions"] += 1
             if a["wilaya"] == "AUTRE":

@@ -38,6 +38,13 @@
   .mine li { display: flex; justify-content: space-between; gap: 10px; padding: 6px 0; border-bottom: 1px solid var(--line2); font-size: 13px; }
   .mine ul { list-style: none; padding: 0; margin: 0; }
   .who-am-i { font-size: 13px; color: var(--muted); }
+  .editaddr { margin-top: 14px; padding: 12px; border: 1px solid var(--line); border-radius: 10px; background: #fbfcfa; }
+  .editaddr .lbl { font-size: 12px; color: var(--muted); margin-bottom: 6px; }
+  .editaddr .row1 { display: flex; gap: 8px; }
+  .editaddr input { flex: 1; font-size: 16px; padding: 9px 11px; }
+  .editaddr input.edited { border-color: var(--accent); background: var(--accent-soft); }
+  .editaddr .note { font-size: 12px; color: var(--muted); margin-top: 6px; }
+  #addrCount.full { color: var(--rev); font-weight: 600; }
 </style>
 </head>
 <body>
@@ -62,6 +69,14 @@
     </div>
     <div class="address" id="address" dir="auto"></div>
     <a class="gm" id="gm" target="_blank" rel="noopener">Voir l'adresse sur Google Maps ↗</a>
+    <div class="editaddr">
+      <div class="lbl">Adresse à enregistrer dans l'application <span id="addrCount"></span></div>
+      <div class="row1">
+        <input id="addrEdit" dir="auto" autocomplete="off" spellcheck="false">
+        <button class="ghost" id="addrReset" title="Revenir à la proposition">↺</button>
+      </div>
+      <div class="note" id="addrNote">Corrigez-la si besoin (fautes, mots en trop). La commune va dans le champ Ville, inutile de la répéter.</div>
+    </div>
     <div class="hints" id="hints"></div>
 
     <div class="q">Quelle est la commune de résidence ?</div>
@@ -77,7 +92,7 @@
       <span class="grow"></span>
       <button class="ghost" id="undoLast">Annuler ma dernière décision</button>
     </div>
-    <div class="keys">Raccourcis : <b>1</b>–<b>5</b> choisir une proposition · <b>P</b> passer · <b>Z</b> annuler la dernière décision</div>
+    <div class="keys">Raccourcis : <b>1</b>–<b>5</b> choisir une proposition · <b>P</b> passer · <b>Z</b> annuler la dernière décision · <b>E</b> corriger l'adresse (<b>Échap</b> pour sortir)</div>
   </div>
 
   <div class="card done hidden" id="done">

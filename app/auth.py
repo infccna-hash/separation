@@ -57,7 +57,7 @@ def init_auth():
         # quality data on every decision (added after the first server version)
         have = {r[1] for r in con.execute("PRAGMA table_info(audit)")}
         for col, typ in (("secs", "REAL"), ("prev_user", "TEXT"), ("sig_code", "TEXT"), ("sig_addr", "TEXT"),
-                         ("sig_ai", "TEXT"), ("sig_hint_w", "TEXT")):
+                         ("sig_ai", "TEXT"), ("sig_hint_w", "TEXT"), ("addr", "TEXT")):
             if col not in have:
                 con.execute(f"ALTER TABLE audit ADD COLUMN {col} {typ}")
         if SERVER and not con.execute("SELECT 1 FROM users WHERE role='admin' AND active=1").fetchone():
@@ -168,12 +168,12 @@ def save_user(data, user_id=None):
                 con.execute("DELETE FROM sessions WHERE user_id=?", (user_id,))
 
 
-def audit(con, job_id, idx, user, action, code="", wilaya="", prev=None, secs=None):
+def audit(con, job_id, idx, user, action, code="", wilaya="", prev=None, secs=None, addr=None):
     """Log one action. `prev` = the row as it was: its decision and the evidence shown to the user."""
     prev = prev or {}
     sig_addr = prev.get("det_code") if (prev.get("det_score") or 0) >= 55 else ""
     con.execute("INSERT INTO audit(job_id, idx, user, action, code, wilaya, prev_code, prev_wilaya, prev_status,"
-                " secs, prev_user, sig_code, sig_addr, sig_ai, sig_hint_w) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                " secs, prev_user, sig_code, sig_addr, sig_ai, sig_hint_w, addr) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (job_id, idx, user, action, code, wilaya, prev.get("final_code"), prev.get("final_wilaya"),
                  prev.get("status"), secs, prev.get("decided_user") or "", prev.get("code_norm") or "",
-                 sig_addr or "", prev.get("ai_code") or "", prev.get("hint_wilaya") or ""))
+                 sig_addr or "", prev.get("ai_code") or "", prev.get("hint_wilaya") or "", addr))

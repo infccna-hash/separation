@@ -393,6 +393,14 @@
     </div>
   </div>
   <div class="card">
+    <h2>Application WinDev</h2>
+    <div class="row">
+      <label>Longueur max de l'adresse <input id="sAddrMax" type="number" min="10" max="254"></label>
+      <label>Longueur max de la ville <input id="sVilleMax" type="number" min="5" max="254"></label>
+    </div>
+    <p class="muted small">Tailles des rubriques de l'application d'origine. Les adresses corrigées par les vérificateurs et les fichiers exportés les respectent.</p>
+  </div>
+  <div class="card">
     <h2>Confidentialité</h2>
     <p class="muted">Tout tourne sur cet ordinateur. Seuls le texte de l'adresse et le code saisi (sans nom, n° de pension, NIN ni montant) sont envoyés à DeepSeek et à Google, et uniquement pour les cas que vous soumettez. Les clés sont stockées dans <code>data/settings.json</code>.</p>
     <div class="actions"><button class="primary" id="btnSaveSettings">Enregistrer les paramètres</button><span id="setSaved" class="muted"></span></div>

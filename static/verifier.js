@@ -73,6 +73,13 @@ function next() {
 
 function render(r) {
   V.shownAt = Date.now();
+  // the address that will go to the application, editable
+  const ed = $("#addrEdit");
+  ed.maxLength = r.addr_max || 50;
+  ed.value = r.addr_suggest || "";
+  V.addrInit = ed.value;
+  V.addrDetected = null;
+  addrChanged();
   $("#ident").textContent = r.ident || `ligne ${r.idx + 1}`;
   $("#code").textContent = r.code_raw || "vide";
   $("#status").textContent = { CONFLIT: "Code et adresse ne concordent pas", INCONNU: "Aucune commune reconnue", ADRESSE_SEULE: "Commune incertaine" }[r.status] || r.status;
@@ -87,19 +94,7 @@ function render(r) {
   if (r.hint_wilaya) h.push(`<div>Indice (${esc((r.hint || "").split("=")[0])}) : wilaya <b>${WIL[r.hint_wilaya] || r.hint_wilaya}</b>${r.hint_code ? `, commune <b>${esc(cname(r.hint_code))}</b>` : ""}</div>`);
   else if (r.hint) h.push(`<div>Indice : ${esc(r.hint)}</div>`);
   $("#hints").innerHTML = h.join("") || `<div>Aucune indication automatique : fiez-vous à votre connaissance des lieux.</div>`;
-  // proposed answers, most likely first
-  const order = [];
-  const add = (c, why) => { if (c && V.communes[c] && !order.find((o) => o.c === c)) order.push({ c, why }); else if (c) { const o = order.find((x) => x.c === c); if (o && !o.why.includes(why)) o.why += ", " + why; } };
-  (r.candidates || []).forEach(([c]) => add(c, "adresse"));
-  add(r.ai_code, "IA");
-  add(r.geo_code, "Maps");
-  add(r.hint_code, "bureau / indice");
-  add(r.code_norm, "code saisi");
-  V.choices = order.slice(0, 5);
-  $("#choices").innerHTML = V.choices.map((o, i) =>
-    `<button class="choice" data-c="${o.c}"><span>${esc(cname(o.c))} <small>${esc(V.communes[o.c].name_ar)} · wilaya ${WIL[V.communes[o.c].wilaya]} · ${esc(o.why)}</small></span><span class="k">${i + 1}</span></button>`).join("")
-    || `<div class="muted">Aucune proposition — choisissez la commune dans la liste ci-dessous.</div>`;
-  document.querySelectorAll(".choice").forEach((b) => b.addEventListener("click", () => decide(b.dataset.c)));
+  renderChoices(r);
   // the wilaya pointed to by the hint comes first in the list
   const groups = [...$("#otherSel").querySelectorAll("optgroup")];
   if (r.hint_wilaya && groups.length === 2) {
@@ -113,14 +108,34 @@ function render(r) {
   $("#same").checked = true;
 }
 
+function renderChoices(r) {
+  // proposed answers, most likely first; a commune named in the corrected address comes first
+  const order = [];
+  const add = (c, why) => { if (c && V.communes[c] && !order.find((o) => o.c === c)) order.push({ c, why }); else if (c) { const o = order.find((x) => x.c === c); if (o && !o.why.includes(why)) o.why += ", " + why; } };
+  (r.candidates || []).forEach(([c]) => add(c, "adresse"));
+  add(r.ai_code, "IA");
+  add(r.geo_code, "Maps");
+  add(r.hint_code, "bureau / indice");
+  add(r.code_norm, "code saisi");
+  if (V.addrDetected && V.communes[V.addrDetected] && !order.find((o) => o.c === V.addrDetected)) order.unshift({ c: V.addrDetected, why: "adresse corrigée" });
+  else if (V.addrDetected) { const o = order.find((x) => x.c === V.addrDetected); if (o) { order.splice(order.indexOf(o), 1); o.why = "adresse corrigée, " + o.why; order.unshift(o); } }
+  V.choices = order.slice(0, 5);
+  $("#choices").innerHTML = V.choices.map((o, i) =>
+    `<button class="choice" data-c="${o.c}"><span>${esc(cname(o.c))} <small>${esc(V.communes[o.c].name_ar)} · wilaya ${WIL[V.communes[o.c].wilaya]} · ${esc(o.why)}</small></span><span class="k">${i + 1}</span></button>`).join("")
+    || `<div class="muted">Aucune proposition — choisissez la commune dans la liste ci-dessous.</div>`;
+  document.querySelectorAll(".choice").forEach((b) => b.addEventListener("click", () => decide(b.dataset.c)));
+}
+
 async function decide(code) {
   if (!V.cur || V.busy) return;
   V.busy = true;
   try {
     const secs = Math.round((Date.now() - (V.shownAt || Date.now())) / 100) / 10;
-    const d = await api(`/api/v/jobs/${V.job}/decide`, { method: "POST", json: { idx: V.cur.idx, code, secs, same_address: !V.cur.qc && $("#same").checked } });
+    const addr = $("#addrEdit").value.trim();
+    const edited = code !== "SKIP" && addr !== V.addrInit.trim();
+    const d = await api(`/api/v/jobs/${V.job}/decide`, { method: "POST", json: { idx: V.cur.idx, code, secs, same_address: !V.cur.qc && $("#same").checked, address: edited ? addr : undefined } });
     if (code === "SKIP") toast("Dossier passé");
-    else toast(`${d.updated} dossier${d.updated > 1 ? "s" : ""} → ${code === "AUTRE" ? "hors wilaya" : cname(code)}`);
+    else toast(`${d.updated} dossier${d.updated > 1 ? "s" : ""} → ${code === "AUTRE" ? "hors wilaya" : cname(code)}${edited ? " · adresse corrigée" : ""}`);
     if (d.updated > 1) V.queue = [];          // grouped decision: refresh the queue
   } catch (e) {
     toast(e.status === 409 ? "Déjà traité par un collègue, dossier suivant." : e.message, e.status !== 409);
@@ -155,8 +170,30 @@ $("#hors").addEventListener("click", () => { if (confirm("Confirmer : ce dossier
 $("#skip").addEventListener("click", () => decide("SKIP"));
 $("#undoLast").addEventListener("click", () => { if (V.mine && V.mine.length) undo(V.mine[0].idx); else toast("Rien à annuler"); });
 $("#logout").addEventListener("click", async (e) => { e.preventDefault(); await fetch("/api/logout", { method: "POST" }); location.href = "/login.html"; });
+function addrChanged() {
+  const ed = $("#addrEdit"), max = ed.maxLength > 0 ? ed.maxLength : 50, n = ed.value.length;
+  $("#addrCount").textContent = `${n} / ${max}`;
+  $("#addrCount").classList.toggle("full", n >= max);
+  ed.classList.toggle("edited", ed.value.trim() !== (V.addrInit || "").trim());
+}
+let detectT;
+$("#addrEdit").addEventListener("input", () => {
+  addrChanged();
+  clearTimeout(detectT);
+  detectT = setTimeout(async () => {
+    try {
+      const d = await api(`/api/v/detect?text=${encodeURIComponent($("#addrEdit").value)}`);
+      const was = V.addrDetected;
+      V.addrDetected = d.code && d.score >= 85 ? d.code : null;
+      if (V.cur && V.addrDetected !== was) renderChoices(V.cur);
+    } catch {}
+  }, 350);
+});
+$("#addrReset").addEventListener("click", () => { $("#addrEdit").value = V.addrInit; V.addrDetected = null; addrChanged(); if (V.cur) renderChoices(V.cur); });
+$("#addrEdit").addEventListener("keydown", (e) => { if (e.key === "Escape") $("#addrEdit").blur(); });
 document.addEventListener("keydown", (e) => {
   if (["INPUT", "SELECT", "TEXTAREA"].includes(document.activeElement.tagName)) return;
+  if (e.key === "e" || e.key === "E") { e.preventDefault(); $("#addrEdit").focus(); $("#addrEdit").select(); return; }
   if (/^[1-5]$/.test(e.key) && V.choices[+e.key - 1]) decide(V.choices[+e.key - 1].c);
   else if (e.key === "p" || e.key === "P") decide("SKIP");
   else if (e.key === "z" || e.key === "Z") $("#undoLast").click();
