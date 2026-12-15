@@ -140,6 +140,10 @@ def start_task(job_id, kind, fn, *args):
 # ------------------------------------------------------------------ guessing columns
 CODE_NAME = re.compile(r"(code|cod|cde).*(com|cne)|^(com|cne|commune|code_?c|codcom|cod_com|c_com)", re.I)
 HINT_NAME = re.compile(r"bureau|poste|code_?post|postal|payeur|agence|agency|ccp|banque|bank|guichet|centre_?pai|bp_|^bp$|مكتب|بريد", re.I)
+# a birthplace (LIEUNAIS, LIEU_NAISS…) is not where the pensioner lives: never read it as an address
+NOT_ADDR_NAME = re.compile(r"nais|birth|ميلاد|ازدياد|مولد", re.I)
+STREET_NAME = re.compile(r"adr|addr|adress|domic|resid|rue|عنوان|سكن", re.I)
+CITY_NAME = re.compile(r"ville|commune|localit|city|بلدية|مدينة", re.I)
 ADDR_NAME = re.compile(r"adr|addr|adress|address|domic|resid|lieu|عنوان|سكن|commune|localit|ville|quartier", re.I)
 
 
@@ -162,7 +166,8 @@ def guess_columns(columns, rows, m: Matcher):
         addr_scores[col] = found / min(len(filled), 600) + (0.4 if ADDR_NAME.search(col) else 0) + min(avg_len, 40) / 200
     code_col = max(code_scores, key=code_scores.get) if code_scores and max(code_scores.values()) > 0.3 else ""
     addr = sorted(((s, c) for c, s in addr_scores.items()
-                   if c != code_col and s >= 0.35 and not HINT_NAME.search(c)), reverse=True)
+                   if c != code_col and s >= 0.35 and not HINT_NAME.search(c) and not NOT_ADDR_NAME.search(c)),
+                  reverse=True)
     addr_cols = [c for _, c in addr[:3]]
     hint_cols = []
     for c in columns:
@@ -718,6 +723,14 @@ def keywords_add(payload: dict = Body(...)):
     return {"added": n}
 
 
+@app.delete("/api/keywords")
+def keywords_clear(learned_only: bool = True):
+    with connect() as con:
+        n = con.execute("DELETE FROM keywords WHERE note LIKE 'appris%'" if learned_only
+                        else "DELETE FROM keywords").rowcount
+    return {"deleted": n}
+
+
 @app.delete("/api/keywords/{kid}")
 def keywords_del(kid: int):
     with connect() as con:
@@ -860,8 +873,7 @@ def run_export(job_id, prog, payload):
     addr_len = max(10, min(254, int(wd_opts.get("address_len") or settings.get("addr_max") or 50)))
     ville_len = max(5, min(254, int(wd_opts.get("ville_len") or settings.get("ville_max") or 15)))
     cols = job["columns"]
-    addr_src = wd_opts.get("address_field") if wd_opts.get("address_field") in cols else \
-        ((job.get("addr_cols") or [""])[0] if job.get("addr_cols") else "")
+    addr_src = wd_opts.get("address_field") if wd_opts.get("address_field") in cols else _addr_col(job)
     ville_src = wd_opts.get("ville_field") if wd_opts.get("ville_field") in cols else next(
         (c for c in cols if re.search(r"^(ville|localite|lib_?com|commune_?lib|nom_?com)", c, re.I)
          and c != job.get("code_col")), "")
@@ -1104,9 +1116,17 @@ def v_jobs(request: Request):
     return out
 
 
+def street_column(cols):
+    """Among the address columns, the one holding the street address (not the city), whatever the order."""
+    cols = [c for c in (cols or []) if c]
+    return (next((c for c in cols if STREET_NAME.search(c)), None)
+            or next((c for c in cols if not CITY_NAME.search(c)), None)
+            or (cols[0] if cols else ""))
+
+
 def _addr_col(job):
     """The address column that goes back to the application's address item."""
-    return (job.get("addr_cols") or [""])[0] if job.get("addr_cols") else ""
+    return street_column(job.get("addr_cols"))
 
 
 def _addr_max():

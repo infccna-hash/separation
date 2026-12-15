@@ -375,8 +375,11 @@ let testT;
 
 const loadKeywords = safe(async () => {
   const k = await api("/api/keywords");
-  $("#kwTable").innerHTML = k.length ? `<thead><tr><th>Mot-clé</th><th>Commune</th><th></th></tr></thead><tbody>` + k.map((x) =>
-    `<tr><td dir="auto">${esc(x.keyword)}</td><td>${esc(cname(x.code))} <span class="b ${S.communes[x.code]?.wilaya}">${WIL_LABEL[S.communes[x.code]?.wilaya] || ""}</span></td><td style="text-align:right"><button class="ghost danger" data-kdel="${x.id}">✕</button></td></tr>`).join("") + "</tbody>"
+  const nLearned = k.filter((x) => (x.note || "").startsWith("appris")).length;
+  $("#kwInfo").innerHTML = k.length ? `${fmt(k.length)} mot${k.length > 1 ? "s" : ""}-clé${k.length > 1 ? "s" : ""} dont ${fmt(nLearned)} appris. Ils s'appliquent à <b>tous</b> les fichiers analysés : supprimez ceux appris sur un fichier d'essai avant de traiter les vraies données.` : "";
+  $("#kwClear").classList.toggle("hidden", !nLearned);
+  $("#kwTable").innerHTML = k.length ? `<thead><tr><th>Mot-clé</th><th>Commune</th><th>Origine</th><th></th></tr></thead><tbody>` + k.map((x) =>
+    `<tr><td dir="auto">${esc(x.keyword)}</td><td>${esc(cname(x.code))} <span class="b ${S.communes[x.code]?.wilaya}">${WIL_LABEL[S.communes[x.code]?.wilaya] || ""}</span></td><td class="small muted">${esc(x.note || "manuel")}</td><td style="text-align:right"><button class="ghost danger" data-kdel="${x.id}">✕</button></td></tr>`).join("") + "</tbody>"
     : `<tbody><tr><td class="muted">Aucun mot-clé.</td></tr></tbody>`;
   $$("[data-kdel]").forEach((b) => b.addEventListener("click", safe(async () => { await api(`/api/keywords/${b.dataset.kdel}`, { method: "DELETE" }); loadKeywords(); })));
 });
@@ -410,7 +413,7 @@ const learn = safe(async () => {
 });
 $("#btnLearn").addEventListener("click", learn);
 $("#btnAddLearned").addEventListener("click", safe(async () => {
-  const items = $$(".lsel:checked").map((c) => S.learned[+c.dataset.i]).map((s) => ({ keyword: s.term, code: s.code, note: `appris (${s.support}, ${Math.round(s.purity * 100)}%)` }));
+  const items = $$(".lsel:checked").map((c) => S.learned[+c.dataset.i]).map((s) => ({ keyword: s.term, code: s.code, note: `appris (${s.support}, ${Math.round(s.purity * 100)}%) — ${S.job.filename}` }));
   if (!items.length) return toast("Rien de coché", true);
   await api("/api/keywords", { method: "POST", json: { items } });
   await api(`/api/jobs/${S.job.id}/analyze`, { method: "POST", json: {} });
@@ -476,9 +479,10 @@ function fillWindev() {
   $("#wdCode").innerHTML = `<option value="">(choisir)</option>` + opts(saved.code_field || S.job.code_col);
   $("#wdTable").value = saved.table || "";
   $("#wdWil").value = saved.wilaya_field || "";
-  $("#wdAddr").value = saved.address_field ?? ((S.job.addr_cols || [])[0] || "");
+  const street = (S.job.addr_cols || []).find((c) => /adr|addr|adress|domic|resid|rue/i.test(c)) || (S.job.addr_cols || []).find((c) => !/ville|commune|localit|city/i.test(c)) || "";
+  $("#wdAddr").value = saved.address_field ?? street;
   $("#wdAddrLen").value = saved.address_len || S.addrMax || 50;
-  $("#wdVille").value = saved.ville_field || "";
+  $("#wdVille").value = saved.ville_field ?? ((S.job.columns || []).find((c) => /^ville$|^localite$|^city$/i.test(c)) || "");
   $("#wdVilleLen").value = saved.ville_len || 15;
   $("#wdDropCommune").checked = !!saved.drop_commune;
   if (saved.enabled === false) $("#wdOn").checked = false;
@@ -701,4 +705,11 @@ $("#stQc").addEventListener("change", safe(async () => {
   if (!jid) return;
   const r = await api(`/api/jobs/${jid}/qc`, { method: "POST", json: { rate: +$("#stQc").value } });
   toast(r.rate ? `Contrôle en aveugle : ${Math.round(r.rate * 100)} % des décisions` : "Contrôle en aveugle désactivé");
+}));
+
+$("#kwClear").addEventListener("click", safe(async () => {
+  if (!confirm("Supprimer tous les mots-clés appris automatiquement ? Les mots-clés saisis à la main sont gardés. Relancez ensuite l'analyse.")) return;
+  const r = await api("/api/keywords?learned_only=true", { method: "DELETE" });
+  toast(`${r.deleted} mots-clés appris supprimés — relancez l'analyse`);
+  loadKeywords();
 }));
