@@ -39,6 +39,10 @@ def build(job, corrections, reference, opts, outdir, base):
     key = _ident(opts.get("key") or job.get("id_col"), "")
     code_field = _ident(opts.get("code_field") or job.get("code_col"), "")
     wil_field = _ident(opts.get("wilaya_field"), "")
+    addr_field = _ident(opts.get("address_field"), "")
+    ville_field = _ident(opts.get("ville_field"), "")
+    addr_len = int(opts.get("address_len") or 50)
+    ville_len = int(opts.get("ville_len") or 15)
     target = opts.get("target", "old")
     if not key or not code_field:
         return [], {"error": "Choisissez la colonne identifiant (clé) et la colonne code commune."}
@@ -59,7 +63,8 @@ def build(job, corrections, reference, opts, outdir, base):
             new_value = new_value[1:]
         rows.append({"CLE": str(c["key"]).strip(), "ANCIEN_CODE": old, "NOUVEAU_CODE": new_value,
                      "CODE_COMMUNE_59": cc.get("new_code", ""), "WILAYA": c["wilaya"],
-                     "CODE_WILAYA": wcodes.get(c["wilaya"], "")})
+                     "CODE_WILAYA": wcodes.get(c["wilaya"], ""),
+                     "ADRESSE": (c.get("address") or "")[:addr_len], "VILLE": (c.get("ville") or "")[:ville_len]})
 
     # the same key twice in the file means the key is not unique: those records are left out of the scripts
     counts = Counter(r["CLE"] for r in rows)
@@ -67,13 +72,15 @@ def build(job, corrections, reference, opts, outdir, base):
     safe = [r for r in rows if r["CLE"] not in dup_keys]
     skipped = [r for r in rows if r["CLE"] in dup_keys]
     stamp = dt.datetime.now().strftime("%Y-%m-%d %H:%M")
+    # Arabic addresses need the Arabic Windows code page (WinDev ANSI on an Arabic Windows)
+    enc = "cp1256" if any(re.search(r"[\u0600-\u06FF]", r["ADRESSE"] + r["VILLE"]) for r in safe) else "cp1252"
     files = []
 
     # 1) CSV
     p = outdir / f"{base}_WINDEV_corrections.csv"
-    cols = ["CLE", "ANCIEN_CODE", "NOUVEAU_CODE", "CODE_COMMUNE_59", "WILAYA", "CODE_WILAYA"]
+    cols = ["CLE", "ANCIEN_CODE", "NOUVEAU_CODE", "CODE_COMMUNE_59", "WILAYA", "CODE_WILAYA", "ADRESSE", "VILLE"]
     lines = [";".join(cols)] + [";".join(r[c].replace(";", ",") for c in cols) for r in safe]
-    p.write_bytes(("\r\n".join(lines) + "\r\n").encode("cp1252", errors="replace"))
+    p.write_bytes(("\r\n".join(lines) + "\r\n").encode(enc, errors="replace"))
     files.append(p.name)
 
     # 2) SQL
@@ -81,7 +88,9 @@ def build(job, corrections, reference, opts, outdir, base):
     out = [
         f"-- Corrections du code commune ({len(safe)} enregistrements) — générées le {stamp}",
         f"-- Fichier de données : {table}   clé : {key}   rubrique code : {code_field}"
-        + (f"   rubrique wilaya : {wil_field}" if wil_field else ""),
+        + (f"   rubrique wilaya : {wil_field}" if wil_field else "")
+        + (f"   adresse : {addr_field} ({addr_len} car.)" if addr_field else "")
+        + (f"   ville : {ville_field} ({ville_len} car.)" if ville_field else ""),
         "-- 1. Faites une SAUVEGARDE complète de la base avant toute exécution.",
         "-- 2. Exécutez d'abord sur une copie (Centre de Contrôle HFSQL > Requêtes SQL, ou WDSQL).",
         "-- 3. Chaque ordre ne modifie l'enregistrement que si son code est encore celui de l'export :",
@@ -94,17 +103,26 @@ def build(job, corrections, reference, opts, outdir, base):
         sets = [f"{code_field} = {_sql_val(r['NOUVEAU_CODE'], code_num)}"]
         if wil_field and r["CODE_WILAYA"]:
             sets.append(f"{wil_field} = '{r['CODE_WILAYA']}'")
+        if addr_field:
+            sets.append(f"{addr_field} = {_sql_val(r['ADRESSE'], False)}")
+        if ville_field and r["VILLE"]:
+            sets.append(f"{ville_field} = {_sql_val(r['VILLE'], False)}")
         if r["ANCIEN_CODE"]:
             guard = f"{code_field} = {_sql_val(r['ANCIEN_CODE'], code_num)}"
         else:
             guard = f"({code_field} IS NULL" + ("" if code_num else f" OR {code_field} = ''") + ")"
         out.append(f"UPDATE {table} SET {', '.join(sets)} WHERE {key} = {_sql_val(r['CLE'], key_num)} AND {guard};")
-    p.write_bytes(("\r\n".join(out) + "\r\n").encode("cp1252", errors="replace"))
+    p.write_bytes(("\r\n".join(out) + "\r\n").encode(enc, errors="replace"))
     files.append(p.name)
 
     # 3) WLanguage procedure
     key_expr = "Val(sCle)" if key_num else "sCle"
     wil_line = (f"\t\tSI sWilaya <> \"\" ALORS {table}.{wil_field} = sWilaya\r\n" if wil_field else "")
+    if addr_field:
+        wil_line += f"\t\t{table}.{addr_field} = Gauche(ExtraitChaîne(sLigne, 7, \";\"), {addr_len})\r\n"
+    if ville_field:
+        wil_line += (f"\t\tsVille est une chaîne = ExtraitChaîne(sLigne, 8, \";\")\r\n"
+                     f"\t\tSI sVille <> \"\" ALORS {table}.{ville_field} = Gauche(sVille, {ville_len})\r\n")
     code_assign = f"{table}.{code_field} = " + ("Val(sNouveau)" if code_num else "sNouveau")
     code_now = f"SansEspace({table}.{code_field})" if not code_num else f"NumériqueVersChaîne({table}.{code_field})"
     old_cmp = "sAncien" if not code_num else "NumériqueVersChaîne(Val(sAncien))"
@@ -182,4 +200,5 @@ Info("Corrections appliquées : " + nAppliquees, ...
 
     return files, {"applied": len(safe), "skipped_keys": len(skipped), "table": table, "key": key,
                    "code_field": code_field, "wilaya_field": wil_field, "target": target,
+                   "address_field": addr_field, "ville_field": ville_field, "encoding": enc,
                    "key_numeric": key_num, "code_numeric": code_num}

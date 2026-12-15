@@ -79,6 +79,15 @@ DAIRAS = {"0319": "Aflou", "0316": "Aflou", "0324": "Aflou",
           "0321": "Oued Morra", "0322": "Oued Morra",
           "0314": "El Ghicha"}
 
+# City name as written in the application's VILLE field (15 characters max). Editable in Référentiel;
+# when the imported file has a city column, the spelling the application already uses wins.
+VILLES = {"0301": "LAGHOUAT", "0302": "KSAR EL HIRANE", "0303": "BENACER BCHOHRA", "0304": "SIDI MAKHLOUF",
+          "0305": "HASSI DELAA", "0306": "HASSI R'MEL", "0307": "AIN MADHI", "0308": "TADJEMOUT", "0309": "KHENEG",
+          "0310": "GUELTAT S SAAD", "0311": "AIN SIDI ALI", "0312": "EL BEIDHA", "0313": "BRIDA",
+          "0314": "EL GHICHA", "0315": "HADJ MECHRI", "0316": "SEBGAG", "0317": "TAOUIALA", "0318": "TADJROUNA",
+          "0319": "AFLOU", "0320": "EL ASSAFIA", "0321": "OUED MORRA", "0322": "OUED M'ZI", "0323": "EL HAOUAITA",
+          "0324": "SIDI BOUZID"}
+
 # Names that very often appear in an address as the WILAYA (or daïra), not the
 # commune of residence. When another commune is also found in the same address,
 # these lose.
@@ -96,6 +105,7 @@ def default_reference():
                 "wilaya": w,
                 "new_code": NEW_CODES.get(code, ""),   # code after the split
                 "daira": DAIRAS.get(code, ""),
+                "ville": VILLES.get(code, ""),
                 "variants": variants,
                 "weak": code in WEAK_NAMES,
                 "lat": None,

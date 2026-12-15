@@ -122,6 +122,16 @@ corrections vers l'application WinDev*:
 | `*_WINDEV_corrections.sql` | one `UPDATE` per record, for the HFSQL Control Center or WDSQL |
 | `*_WINDEV_procedure.txt` | WLanguage procedure applying the CSV (`HLitRecherchePremier` … `hIdentique`, `HModifie`) in a transaction, with a log |
 
+**Field sizes.** The application's address item holds 50 characters and its city (VILLE) item 15 (both
+adjustable). Every export adds `NV_ADRESSE` and `NV_VILLE` at those sizes, and the WinDev files write them when the
+address / city items are named. The address is fitted step by step, stopping as soon as it fits: remove the
+wilaya mention when it is wrong (an Aflou record saying "wilaya de Laghouat"); if too long, remove any wilaya /
+daïra mention, then the commune name (it is in VILLE), then abbreviate common words (LOGEMENTS → LOGTS…); as a last
+resort cut at the last whole word and list the record in the report (sheet *Adresses coupées*) for a human to
+check. An address is never left empty. The city is the spelling the application already uses most for that
+commune when the file has a city column, otherwise the short name from *Référentiel* (15 characters max,
+e.g. `BENACER BCHOHRA`, `GUELTAT S SAAD`).
+
 Settings: data file (table) name, key item (unique identifier, default the ID column), commune code item (default
 the code column), optional wilaya item, and the value to write: the corrected code (03xx) or the new code (59xx for
 Aflou). Every update is guarded by the code as exported: running it twice changes nothing, and a record changed

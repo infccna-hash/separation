@@ -113,7 +113,7 @@ def _fill_defaults(ref):
         dc = by.get(c.get("code"))
         if not dc:
             continue
-        for k in ("new_code", "daira"):
+        for k in ("new_code", "daira", "ville"):
             if not c.get(k) and dc.get(k):
                 c[k] = dc[k]
                 changed = True

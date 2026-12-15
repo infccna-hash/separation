@@ -259,7 +259,13 @@
       <label>Rubrique clé (identifiant unique) <select id="wdKey"></select></label>
       <label>Rubrique code commune <select id="wdCode"></select></label>
       <label>Rubrique wilaya (facultatif) <input id="wdWil" placeholder="ex. CODE_WIL"></label>
+      <label>Rubrique adresse (facultatif) <input id="wdAddr" placeholder="ex. ADRESSE"></label>
+      <label>Longueur max adresse <input id="wdAddrLen" type="number" min="10" max="254" value="50"></label>
+      <label>Rubrique ville (facultatif) <input id="wdVille" placeholder="ex. VILLE"></label>
+      <label>Longueur max ville <input id="wdVilleLen" type="number" min="5" max="254" value="15"></label>
     </div>
+    <label class="inline" style="margin:10px 0 0"><input type="checkbox" id="wdDropCommune"> Retirer aussi le nom de la commune de l'adresse (il est dans la ville)</label>
+    <p class="muted small">Adresse : la mention de wilaya erronée (« wilaya de Laghouat » sur un dossier d'Aflou) est retirée ; si l'adresse dépasse la longueur, la mention de wilaya/daïra puis le nom de la commune sont retirés, puis les mots usuels abrégés (LOGEMENTS → LOGTS…) ; en dernier recours elle est coupée au dernier mot entier, et listée dans le rapport pour relecture. Ville : l'orthographe déjà utilisée dans le fichier si elle tient, sinon le nom court du Référentiel.</p>
     <div class="checks" style="margin-top:10px">
       <label><input type="radio" name="wdTarget" value="old" checked> Écrire le code corrigé actuel (ex. 0302, 0319)</label>
       <label><input type="radio" name="wdTarget" value="new"> Écrire le nouveau code (5901–5912 pour Aflou, 03xx pour Laghouat)</label>

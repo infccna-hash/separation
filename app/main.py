@@ -15,6 +15,7 @@ from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 
 from . import ai_deepseek, auth, geo_google, windev
+from .address import AddressFitter, villes_from_data
 from .io_files import read_table, write_dbf, write_excel
 from .matcher import (CODE_SEUL, CONFIRME, CONFLIT, HORS_WILAYA, INCONNU, MEME_WILAYA, ADRESSE_SEULE, Matcher,
                       apply_hints, frequent_unknown_terms, hint_value, learn_hints, learn_terms)
@@ -728,6 +729,9 @@ def reference_put(ref: dict = Body(...)):
         if c.get("wilaya") not in (AFLOU, LAGHOUAT):
             raise HTTPException(400, f"Wilaya invalide pour {c.get('code')}")
         c["code"] = norm_code(c["code"])
+        c["ville"] = (c.get("ville") or "").strip()
+        if len(c["ville"]) > 15:
+            raise HTTPException(400, f"Ville trop longue pour {c['code']} : « {c['ville']} » ({len(c['ville'])} > 15 caractères).")
         c["variants"] = [v.strip() for v in c.get("variants", []) if v and v.strip()]
         c["alt_codes"] = [a.strip() for a in c.get("alt_codes", []) if a and a.strip()]
     save_reference(ref)
@@ -833,11 +837,49 @@ def run_export(job_id, prog, payload):
     with connect() as con:
         all_rows = [row_to_dict(r) for r in con.execute("SELECT * FROM rows WHERE job_id=? ORDER BY idx", (job_id,))]
 
+    # address and city fitted to the WinDev application's field sizes
+    wd_opts = payload.get("windev") or {}
+    addr_len = max(10, min(254, int(wd_opts.get("address_len") or 50)))
+    ville_len = max(5, min(254, int(wd_opts.get("ville_len") or 15)))
+    cols = job["columns"]
+    addr_src = wd_opts.get("address_field") if wd_opts.get("address_field") in cols else \
+        ((job.get("addr_cols") or [""])[0] if job.get("addr_cols") else "")
+    ville_src = wd_opts.get("ville_field") if wd_opts.get("ville_field") in cols else next(
+        (c for c in cols if re.search(r"^(ville|localite|lib_?com|commune_?lib|nom_?com)", c, re.I)
+         and c != job.get("code_col")), "")
+    prog["message"] = "adresses et villes"
+    m = matcher()
+    fitter = AddressFitter(m, addr_len, bool(wd_opts.get("drop_commune")))
+    from_data = villes_from_data(((r["final_code"], r["data"].get(ville_src, "")) for r in all_rows
+                                  if r["status"] == "CONFIRME"), ville_src, m, ville_len)
+    ville_of = {c["code"]: (from_data.get(c["code"]) or c.get("ville") or c["name_fr"].upper())[:ville_len]
+                for c in ref["communes"]}
+    fit_stats = {"changed": 0, "truncated": 0, "source": addr_src, "ville_source": ville_src,
+                 "villes_from_data": len(from_data)}
+    cut_rows = []
+    for r in all_rows:
+        src = str(r["data"].get(addr_src, "")) if addr_src else ""
+        decided = r["final_code"] and not r["needs_review"]
+        if decided:
+            a, info = fitter.fit(src, r["final_code"])
+        else:
+            a, info = fitter.fit(src, "")
+        r["nv_adresse"] = a
+        r["nv_ville"] = ville_of.get(r["final_code"], "") if decided else ""
+        fit_stats["changed"] += int(info["changed"])
+        if info["truncated"]:
+            fit_stats["truncated"] += 1
+            cut_rows.append({"LIGNE": r["idx"] + 1,
+                             "IDENTIFIANT": r["data"].get(job.get("id_col") or "", "") if job.get("id_col") else "",
+                             "ADRESSE_ORIGINE": src, "ADRESSE_%d" % addr_len: a, "COMMUNE": r["nv_ville"]})
+
     groups = {"AFLOU": [], "LAGHOUAT": [], "A_VERIFIER": [], "AUTRE": []}
     code_col = job["code_col"]
     for r in all_rows:
         data = dict(r["data"])
         nv = _new_values(r, by_code, fix_code)
+        nv["NV_ADRESSE"] = r["nv_adresse"]
+        nv["NV_VILLE"] = r["nv_ville"]
         if fix_code and code_col and r["final_code"] and not r["needs_review"]:
             orig = str(data.get(code_col, "")).strip()
             newc = r["final_code"]
@@ -853,7 +895,8 @@ def run_export(job_id, prog, payload):
     base = re.sub(r"[^A-Za-z0-9_-]", "_", job["name"])[:40] or "fichier"
     files = []
     orig_cols = job["columns"]
-    new_names = [n for n, _ in NEW_FIELDS]
+    new_fields = NEW_FIELDS[:5] + [("NV_ADRESSE", addr_len), ("NV_VILLE", ville_len)] + NEW_FIELDS[5:]
+    new_names = [n for n, _ in new_fields]
     xl_cols = orig_cols + [c for c in new_names if c not in orig_cols] + ["_ADRESSE_LUE", "_SUGG_IA", "_SUGG_GEO"]
     text_cols = set(new_names) | ({code_col} if code_col else set())
     nonempty = [g for g, v in groups.items() if v]
@@ -867,7 +910,7 @@ def run_export(job_id, prog, payload):
     if n_dbf:
         fields = list(job["fields"])
         existing = {f["name"].upper() for f in fields}
-        for n, L in NEW_FIELDS:
+        for n, L in new_fields:
             if n not in existing:
                 fields.append({"name": n, "type": "N" if n == "CONFIANCE" else "C", "length": L, "decimal": 0})
         for g in nonempty:
@@ -891,8 +934,17 @@ def run_export(job_id, prog, payload):
     prog["message"] = "fichier des corrections"
     id_col = job.get("id_col") or ""
     corr = []
+    want_addr = bool((wd_opts.get("address_field") or "").strip())
+    want_ville = bool((wd_opts.get("ville_field") or "").strip())
     for r in all_rows:
-        if r["needs_review"] or not r["final_code"] or r["final_code"] == r["code_norm"]:
+        if r["needs_review"] or not r["final_code"]:
+            continue
+        src_addr = str(r["data"].get(addr_src, "")).strip() if addr_src else ""
+        src_ville = str(r["data"].get(ville_src, "")).strip() if ville_src else None
+        code_changes = r["final_code"] != r["code_norm"]
+        addr_changes = want_addr and r["nv_adresse"] != src_addr
+        ville_changes = want_ville and (src_ville is None or r["nv_ville"] != src_ville)
+        if not (code_changes or addr_changes or ville_changes):
             continue
         cc = by_code.get(r["final_code"], {})
         corr.append({
@@ -900,6 +952,9 @@ def run_export(job_id, prog, payload):
             "CODE_SAISI": r["code_raw"], "CODE_CORRIGE": r["final_code"], "NOUVEAU_CODE": cc.get("new_code", ""),
             "COMMUNE": cc.get("name_fr", ""), "WILAYA": r["final_wilaya"], "ADRESSE": r["address"],
             "STATUT": r["status"], "DECIDE_PAR": r["decided_by"], "INDICE": r.get("hint_info") or "",
+            "NOUVELLE_ADRESSE": r["nv_adresse"], "VILLE": r["nv_ville"],
+            "CHANGE": "+".join(x for x, y in (("code", code_changes), ("adresse", addr_changes),
+                                              ("ville", ville_changes)) if y),
         })
     windev_info = None
     if corr:
@@ -909,11 +964,12 @@ def run_export(job_id, prog, payload):
         write_excel(cp, [("Corrections", cols, corr, {"IDENTIFIANT", "CODE_SAISI", "CODE_CORRIGE", "NOUVEAU_CODE"})])
         files.append(cp.name)
         # package for the WinDev application the data came from
-        wd_opts = payload.get("windev") or {}
         if wd_opts.get("enabled", True):
             wfiles, windev_info = windev.build(
                 job, [{"key": x["IDENTIFIANT"], "old": x["CODE_SAISI"], "code": x["CODE_CORRIGE"],
-                       "wilaya": x["WILAYA"]} for x in corr], ref, wd_opts, outdir, base)
+                       "wilaya": x["WILAYA"], "address": x["NOUVELLE_ADRESSE"], "ville": x["VILLE"]}
+                      for x in corr], ref, {**wd_opts, "address_len": addr_len, "ville_len": ville_len},
+                outdir, base)
             files += wfiles
     prog["done"] += 1
 
@@ -930,8 +986,13 @@ def run_export(job_id, prog, payload):
         sum_rows.append({"Rubrique": f'Commune {c["code"]} {cc.get("name_fr", "")} ({cc.get("wilaya", "")})',
                          "Nombre": c["n"]})
     sum_rows.append({"Rubrique": "Codes à corriger dans l'application", "Nombre": len(corr)})
+    sum_rows.append({"Rubrique": f"Adresses modifiées pour tenir en {addr_len} caractères", "Nombre": fit_stats["changed"]})
+    sum_rows.append({"Rubrique": "Adresses coupées (à relire)", "Nombre": fit_stats["truncated"]})
     rp = outdir / f"{base}_RAPPORT.xlsx"
-    write_excel(rp, [("Résumé", ["Rubrique", "Nombre"], sum_rows, set())])
+    sheets = [("Résumé", ["Rubrique", "Nombre"], sum_rows, set())]
+    if cut_rows:
+        sheets.append(("Adresses coupées", list(cut_rows[0].keys()), cut_rows, {"IDENTIFIANT"}))
+    write_excel(rp, sheets)
     files.append(rp.name)
     prog["done"] += 1
 
@@ -944,7 +1005,7 @@ def run_export(job_id, prog, payload):
     prog["done"] = prog["total"]
     prog["message"] = ""
     prog["result"] = {"files": files, "counts": {g: len(v) for g, v in groups.items()}, "corrections": len(corr),
-                      "windev": windev_info}
+                      "windev": windev_info, "fit": {**fit_stats, "address_len": addr_len, "ville_len": ville_len}}
 
 
 @app.post("/api/jobs/{job_id}/export")

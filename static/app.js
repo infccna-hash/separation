@@ -437,6 +437,9 @@ $("#btnExport").addEventListener("click", safe(async () => {
   const formats = [$("#xDbf").checked && "dbf", $("#xXlsx").checked && "xlsx"].filter(Boolean);
   const windev = { enabled: $("#wdOn").checked, table: $("#wdTable").value.trim(), key: $("#wdKey").value,
     code_field: $("#wdCode").value, wilaya_field: $("#wdWil").value.trim(),
+    address_field: $("#wdAddr").value.trim(), address_len: +$("#wdAddrLen").value || 50,
+    ville_field: $("#wdVille").value.trim(), ville_len: +$("#wdVilleLen").value || 15,
+    drop_commune: $("#wdDropCommune").checked,
     target: ($("input[name=wdTarget]:checked") || {}).value || "old" };
   try { localStorage.setItem("wd_" + S.job.id, JSON.stringify(windev)); } catch {}
   $("#btnExport").disabled = true;
@@ -446,10 +449,11 @@ $("#btnExport").addEventListener("click", safe(async () => {
   setTimeout(() => { if ($("#taskBar").classList.contains("hidden")) $("#btnExport").disabled = false; }, 4000);
 }));
 function showExport(d) {
-  const wd = d.windev;
+  const wd = d.windev, fit = d.fit || {};
   $("#exportResult").innerHTML = `<p>${Object.entries(d.counts).map(([k, v]) => `<span class="b ${k}">${WIL_LABEL[k]} ${fmt(v)}</span>`).join(" ")}</p>
     ${d.corrections ? `<p class="muted small">${fmt(d.corrections)} codes à corriger dans la base d'origine : voir le fichier CORRECTIONS.</p>` : ""}
     ${d.counts.A_VERIFIER ? `<p class="muted small">${fmt(d.counts.A_VERIFIER)} lignes restent à vérifier : elles sont dans le fichier A_VERIFIER, pas dans les fichiers des wilayas.</p>` : ""}
+    ${fit.source ? `<p class="muted small">Adresses (colonne ${esc(fit.source)}) : ${fmt(fit.changed)} ajustées pour tenir en ${fit.address_len} caractères${fit.truncated ? `, dont <b>${fmt(fit.truncated)} coupées</b> — à relire dans le RAPPORT, feuille « Adresses coupées »` : ""}. Villes en ${fit.ville_len} caractères${fit.villes_from_data ? ` (orthographe reprise du fichier pour ${fit.villes_from_data} communes)` : ""}.</p>` : ""}
     ${wd ? (wd.error ? `<p class="b rev" style="white-space:normal">${esc(wd.error)}</p>` :
       `<p class="muted small">WinDev : ${fmt(wd.applied)} corrections pour ${esc(wd.table)}.${esc(wd.code_field)} (clé ${esc(wd.key)}${wd.key_numeric ? ", numérique" : ""})${wd.skipped_keys ? ` · <b>${fmt(wd.skipped_keys)} exclues</b> : clé vide ou en double` : ""}.</p>`) : ""}
     <div class="files">${d.files.map((f) => `<a href="/api/download/${S.job.id}/${encodeURIComponent(f)}" download><span>${esc(f)}</span><span>Télécharger ↓</span></a>`).join("")}</div>`;
@@ -464,6 +468,11 @@ function fillWindev() {
   $("#wdCode").innerHTML = `<option value="">(choisir)</option>` + opts(saved.code_field || S.job.code_col);
   $("#wdTable").value = saved.table || "";
   $("#wdWil").value = saved.wilaya_field || "";
+  $("#wdAddr").value = saved.address_field ?? ((S.job.addr_cols || [])[0] || "");
+  $("#wdAddrLen").value = saved.address_len || 50;
+  $("#wdVille").value = saved.ville_field || "";
+  $("#wdVilleLen").value = saved.ville_len || 15;
+  $("#wdDropCommune").checked = !!saved.drop_commune;
   if (saved.enabled === false) $("#wdOn").checked = false;
   const r = $(`input[name=wdTarget][value="${saved.target || "old"}"]`);
   if (r) r.checked = true;
@@ -475,7 +484,7 @@ function renderRef() {
   if (!S.ref) return;
   $("#wcAflou").value = S.ref.wilaya_codes?.AFLOU || "";
   $("#wcLaghouat").value = S.ref.wilaya_codes?.LAGHOUAT || "";
-  $("#refTable").innerHTML = `<thead><tr><th>Code</th><th>Autres codes</th><th>Nom</th><th>الاسم</th><th>Wilaya</th><th>Nouveau code</th><th>Daïra</th><th>Orthographes rencontrées (séparées par ; )</th><th>Lat</th><th>Lng</th></tr></thead><tbody>` +
+  $("#refTable").innerHTML = `<thead><tr><th>Code</th><th>Autres codes</th><th>Nom</th><th>الاسم</th><th>Wilaya</th><th>Nouveau code</th><th>Daïra</th><th>Ville (15 max)</th><th>Orthographes rencontrées (séparées par ; )</th><th>Lat</th><th>Lng</th></tr></thead><tbody>` +
     S.ref.communes.map((c, i) => `<tr data-i="${i}">
       <td><input data-f="code" value="${esc(c.code)}" style="width:62px"></td>
       <td><input data-f="alt_codes" value="${esc((c.alt_codes || []).join("; "))}" style="width:90px"></td>
@@ -484,6 +493,7 @@ function renderRef() {
       <td><select data-f="wilaya"><option ${c.wilaya === "AFLOU" ? "selected" : ""}>AFLOU</option><option ${c.wilaya === "LAGHOUAT" ? "selected" : ""}>LAGHOUAT</option></select></td>
       <td><input data-f="new_code" value="${esc(c.new_code || "")}" style="width:70px"></td>
       <td><input data-f="daira" value="${esc(c.daira || "")}" style="width:120px"></td>
+      <td><input data-f="ville" value="${esc(c.ville || "")}" maxlength="15" style="width:130px"></td>
       <td style="min-width:340px"><textarea data-f="variants" dir="auto">${esc((c.variants || []).join("; "))}</textarea></td>
       <td><input data-f="lat" value="${c.lat ?? ""}" style="width:82px"></td>
       <td><input data-f="lng" value="${c.lng ?? ""}" style="width:82px"></td></tr>`).join("") + "</tbody>";
