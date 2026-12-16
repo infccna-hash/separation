@@ -211,3 +211,12 @@ button.chip:hover { border-color: var(--accent); background: var(--accent-soft);
 .addrfix { margin-top: 4px; }
 .addrfix input { width: 100%; font-size: 12px; padding: 3px 6px; }
 .addrfix input.edited { border-color: var(--accent); background: var(--accent-soft); }
+
+/* Système */
+#tab-systeme h3 { font-size: 13px; font-weight: 600; margin: 16px 0 6px; }
+#tab-systeme .kpi .n small { font-size: 14px; font-weight: 500; color: var(--muted); }
+.sy-alert { display: block; margin: 6px 0; padding: 7px 11px; border-radius: 8px; font-size: 12.5px; line-height: 1.45; }
+.sy-alert.bad { background: var(--rev-soft); color: var(--rev); font-weight: 500; }
+.sy-alert.warn { background: #fdf1dc; color: #7a4d00; }
+.sy-alert.info { background: var(--accent-soft); color: var(--ink); }
+.sy-alert.ok { background: var(--aflou-soft); color: var(--aflou); }

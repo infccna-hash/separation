@@ -85,6 +85,34 @@ Without Docker (Linux): `./run-server.sh` (same thing, port 8000).
 
 On the laptop (`run.bat` / `run.sh`) nothing changes: local mode, no login, listening on 127.0.0.1 only.
 
+### Système tab: how the app is running
+
+For the administrator. It shows how the app runs inside, not the work done (that is *Statistiques*):
+
+- **Alerts**: server errors, slow calls, a workstation on a slow network, low disk space, the initial
+  password file still present, HTTPS off.
+- **Speed from this workstation** (*Tester le réseau*): round trip, server time and network throughput,
+  measured from the browser. Run it on the workstation that feels slow. It tells a network problem
+  (cable, Wi-Fi, switch) from a server problem.
+- **Active workstations**: every browser measures its own requests and the server's share of each one.
+  The remainder is network time, shown per person and per IP.
+- **Requests**: per call, the count, median, 95th percentile, maximum and errors for the last hour, plus
+  requests in progress and requests that took over a second.
+- **Detection logic** (per file): each signal (typed code, commune read in the address, keyword, post office,
+  AI, geolocation) compared with what people decided. It also lists keywords that verifiers keep contradicting,
+  shows the self-test (every commune name must still be recognised, which catches a keyword that takes over a
+  name), the addresses blocking the most records, and how confident the automatic decisions are.
+- **Long tasks** (analysis, export, AI, geolocation) with duration and rows per second; **outside services**
+  (DeepSeek, Google, OpenStreetMap) with response times and their last failure.
+- **Errors** with their technical trace (click a row), kept across restarts.
+- **Server and database**: code version (git commit or code fingerprint), memory, database and journal size,
+  free disk. *Tester la vitesse du disque* measures database writes. Slow writes usually mean Docker on Windows
+  with `./data` shared from Windows; use a Docker volume or run without Docker. *Optimiser la base*
+  checkpoints the journal, refreshes the statistics SQLite uses to plan queries and, optionally, compacts the file.
+
+Browsers send only two numbers per request (total time, server time). Nothing about the records leaves
+the server.
+
 ## Workflow
 
 1. **Fichier** — drop the DBF/Excel. Columns are guessed (code commune, address, ID); check them, then *Lancer l'analyse*.

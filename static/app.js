@@ -10,12 +10,25 @@ const WIL_LABEL = { AFLOU: "Aflou", LAGHOUAT: "Laghouat", A_VERIFIER: "À vérif
 async function api(path, opts = {}) {
   const o = { ...opts };
   if (o.json !== undefined) { o.body = JSON.stringify(o.json); o.headers = { "Content-Type": "application/json" }; delete o.json; }
+  const t0 = performance.now();
   const r = await fetch(path, o);
   let d = null;
   try { d = await r.json(); } catch { /* non-json */ }
+  timing(t0, r);
   if (!r.ok) throw new Error((d && d.detail) || `Erreur ${r.status}`);
   return d;
 }
+/* time of each request in this browser, and the server's share (Server-Timing): sent every minute for the Système page */
+const RUM = [];
+function timing(t0, r) {
+  const m = /dur=([\d.]+)/.exec(r.headers.get("Server-Timing") || "");
+  if (m) RUM.push([Math.round(performance.now() - t0), Math.round(+m[1])]);
+}
+setInterval(() => {
+  if (!RUM.length) return;
+  const samples = RUM.splice(0, 200);
+  fetch("/api/v/rum", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ samples }) }).catch(() => {});
+}, 60000);
 function toast(msg, err = false) {
   const t = $("#toast"); t.textContent = msg; t.className = "show" + (err ? " err" : "");
   clearTimeout(t._h); t._h = setTimeout(() => (t.className = ""), err ? 6000 : 2800);
@@ -37,6 +50,8 @@ function showTab(name) {
   if (name === "export") fillWindev();
   if (name === "equipe") loadTeam();
   if (name === "stats") loadStats();
+  clearInterval(S.sysTimer);
+  if (name === "systeme") { loadSystem(); S.sysTimer = setInterval(() => { if ($("#syAuto").checked && !document.hidden) loadSystem(false); }, 10000); }
   location.hash = name;
 }
 $$(".tabs button").forEach((b) => b.addEventListener("click", () => showTab(b.dataset.tab)));
@@ -712,4 +727,173 @@ $("#kwClear").addEventListener("click", safe(async () => {
   const r = await api("/api/keywords?learned_only=true", { method: "DELETE" });
   toast(`${r.deleted} mots-clés appris supprimés — relancez l'analyse`);
   loadKeywords();
+}));
+
+/* ---------------------------------------------------------------- Système */
+const bytes = (n) => n === null || n === undefined ? "—" : n >= 1073741824 ? (n / 1073741824).toFixed(1) + " Go" : n >= 1048576 ? (n / 1048576).toFixed(1) + " Mo" : Math.round(n / 1024) + " Ko";
+const dur = (s) => s >= 86400 ? `${Math.floor(s / 86400)} j ${Math.floor(s % 86400 / 3600)} h` : s >= 3600 ? `${Math.floor(s / 3600)} h ${Math.floor(s % 3600 / 60)} min` : s >= 60 ? `${Math.floor(s / 60)} min` : `${s} s`;
+const msCell = (v, warn = 500, bad = 1500) => v === null || v === undefined ? '<span class="muted">—</span>' : `<span class="b ${v >= bad ? "rev" : v >= warn ? "st" : "AFLOU"}">${fmt(v)} ms</span>`;
+const kv = (rows) => `<table class="tbl compact">${rows.map(([k, v]) => `<tr><td class="muted">${k}</td><td>${v}</td></tr>`).join("")}</table>`;
+
+const loadSystem = safe(async (full = true) => {
+  const d = await api("/api/system");
+  const p = d.process, st = d.storage, rq = d.requests;
+  const v = p.version;
+  $("#syVersion").textContent = `version ${v.commit ? "git " + v.commit + " · " : ""}code ${v.fingerprint}${v.date ? " du " + v.date.replace("T", " ") : ""} · ${p.mode}`;
+  $("#syWarn").innerHTML = d.warnings.length ? d.warnings.map((w) => `<div class="sy-alert ${w.level}">${esc(w.text)}</div>`).join("")
+    : '<div class="sy-alert ok">Rien à signaler.</div>';
+  $("#syKpis").innerHTML = `
+    <div class="kpi"><div class="n">${dur(p.uptime_s)}</div><div class="l">en marche depuis ${esc(p.started.replace("T", " "))}</div></div>
+    <div class="kpi ${rq.api_p95 > 1500 ? "A_VERIFIER" : "AFLOU"}"><div class="n">${rq.api_p50 ?? "—"}<small> ms</small></div><div class="l">temps serveur médian · 95 % sous ${rq.api_p95 ?? "—"} ms · ${fmt(rq.api_count)} appels/h</div></div>
+    <div class="kpi ${d.errors_24h ? "A_VERIFIER" : ""}"><div class="n">${fmt(d.errors_24h)}</div><div class="l">erreurs sur 24 h · ${fmt(rq.denied)} accès refusés/h</div></div>
+    <div class="kpi"><div class="n">${d.people.length}</div><div class="l">postes actifs · ${fmt(d.sessions)} sessions ouvertes · ${rq.active.length} requête(s) en cours</div></div>
+    <div class="kpi"><div class="n">${bytes(p.rss)}</div><div class="l">mémoire · ${p.threads} fils · ${p.cpus} processeurs${p.load ? " · charge " + p.load[0] : ""}</div></div>`;
+  $("#syPeople").innerHTML = d.people.length ? `<thead><tr><th>Personne</th><th>Écran</th><th>Poste (IP)</th><th>Dernière action</th><th>Requêtes</th><th>Temps total médian</th><th>dont réseau</th><th>95 % des requêtes</th></tr></thead><tbody>` +
+    d.people.map((x) => `<tr><td><b>${esc(x.display)}</b> <span class="who">${esc(x.user)}${x.role === "admin" ? " · admin" : ""}</span></td><td>${esc(x.where || "—")}</td><td class="mono">${esc(x.ip)}</td>
+      <td>il y a ${dur(x.ago)}</td><td>${fmt(x.requests)}</td><td>${x.rum_n ? msCell(x.total_p50, 400, 1200) : '<span class="muted small">mesure dans 1 min</span>'}</td>
+      <td>${x.rum_n ? msCell(x.net_p50, 150, 400) : "—"}</td><td>${x.rum_n ? msCell(x.total_p95, 800, 2500) : "—"}</td></tr>`).join("") + "</tbody>"
+    : '<tbody><tr><td class="muted">Personne dans les 15 dernières minutes.</td></tr></tbody>';
+  // requests per minute
+  const mx = Math.max(1, ...rq.per_min);
+  $("#sySpark").innerHTML = `<div style="display:flex;align-items:flex-end;gap:2px;height:44px;margin:4px 0 2px">${rq.per_min.map((n, i) =>
+    `<div title="il y a ${59 - i} min : ${n} requêtes${rq.err_min[i] ? ", " + rq.err_min[i] + " erreurs" : ""}" style="flex:1;height:${Math.max(n ? 2 : 0, Math.round(44 * n / mx))}px;background:${rq.err_min[i] ? "var(--rev)" : "var(--accent)"};border-radius:2px"></div>`).join("")}</div>
+    <div class="muted small" style="display:flex;justify-content:space-between"><span>il y a 1 h</span><span>requêtes par minute</span><span>maintenant</span></div>`;
+  $("#syRoutes").innerHTML = `<thead><tr><th>Appel</th><th>Nombre</th><th>Médiane</th><th>95 %</th><th>Max</th><th>Temps cumulé</th><th>Erreurs</th><th>Refusés</th></tr></thead><tbody>` +
+    rq.routes.map((r) => `<tr><td class="mono small">${esc(r.method)} ${esc(r.route)}</td><td>${fmt(r.n)}</td><td>${msCell(r.p50)}</td><td>${msCell(r.p95, 800, 2000)}</td><td>${fmt(r.max)} ms</td><td>${r.total_s} s</td>
+      <td>${r.err ? `<span class="b rev">${r.err}</span>` : "0"}</td><td>${r.denied || 0}</td></tr>`).join("") + "</tbody>";
+  $("#sySlow").innerHTML = (rq.active.length ? `<p class="small"><b>En cours :</b> ${rq.active.map((a) => `${esc(a.method)} ${esc(a.route)} (${esc(a.user || "?")}, ${a.secs} s)`).join(" · ")}</p>` : "") +
+    (rq.slow.length ? `<details class="help"><summary>Requêtes de plus d'une seconde (${rq.slow.length})</summary><table class="tbl compact">${rq.slow.map((x) =>
+      `<tr><td class="mono small">${esc(x.at.replace("T", " "))}</td><td class="mono small">${esc(x.method)} ${esc(x.route)}</td><td>${fmt(x.ms)} ms</td><td>${esc(x.user)}</td><td>${x.status}</td></tr>`).join("")}</table></details>` : "");
+  $("#syTasks").innerHTML = d.tasks.length ? `<thead><tr><th>Début</th><th>Tâche</th><th>Fichier</th><th>Durée</th><th>Lignes</th><th>État</th></tr></thead><tbody>` +
+    d.tasks.map((t) => `<tr><td class="small">${esc((t.started || "").replace("T", " ").slice(5, 16))}</td><td>${esc(t.kind)}</td><td class="small">${esc(t.filename || t.job_id)}</td>
+      <td>${t.secs !== null && t.secs !== undefined ? dur(Math.round(t.secs)) : "—"}${t.rate ? ` <span class="muted small">${fmt(t.rate)} lignes/s</span>` : ""}</td><td>${t.total ? fmt(t.done) + " / " + fmt(t.total) : "—"}</td>
+      <td>${t.state === "done" ? '<span class="b AFLOU">terminée</span>' : t.state === "running" ? '<span class="b st">en cours</span>' : `<span class="b rev" title="${esc(t.message)}">erreur</span>`}</td></tr>`).join("") + "</tbody>"
+    : '<tbody><tr><td class="muted">Aucune tâche depuis la mise à jour.</td></tr></tbody>';
+  $("#syExt").innerHTML = d.external.length ? `<table class="tbl compact"><thead><tr><th>Service</th><th>Appels</th><th>Échecs</th><th>Médiane</th><th>Dernier appel</th></tr></thead><tbody>` +
+    d.external.map((e) => `<tr><td>${esc(e.service)}</td><td>${fmt(e.calls)}</td><td>${e.errors ? `<span class="b rev">${e.errors}</span>` : 0}</td><td>${msCell(e.p50, 3000, 15000)}</td><td class="small">${esc((e.last || "").replace("T", " ").slice(5, 16))}</td></tr>` +
+      (e.last_error ? `<tr><td colspan="5" class="small muted">Dernier échec ${esc((e.last_error_at || "").replace("T", " ").slice(5, 16))} : ${esc(e.last_error)}</td></tr>` : "")).join("") + "</tbody></table>"
+    : '<p class="muted small">Aucun appel à DeepSeek, Google ou OpenStreetMap depuis le démarrage. Seuls le texte de l\'adresse et le code saisi leur sont envoyés.</p>';
+  $("#syErrors").innerHTML = d.errors.length ? `<thead><tr><th>Quand</th><th>Où</th><th>Qui</th><th>Erreur</th></tr></thead><tbody>` +
+    d.errors.map((e) => `<tr data-err="${e.id}" style="cursor:pointer"><td class="small mono">${esc(e.at.replace("T", " ").slice(5))}</td><td class="small">${esc(e.kind)} · ${esc(e.place)}</td><td>${esc(e.user || "—")}</td><td class="small">${esc(e.message)}</td></tr>`).join("") + "</tbody>"
+    : '<tbody><tr><td class="muted">Aucune erreur enregistrée.</td></tr></tbody>';
+  $$("[data-err]").forEach((tr) => tr.addEventListener("click", safe(async () => {
+    const e = await api(`/api/system/errors/${tr.dataset.err}`);
+    $("#syTrace").textContent = `${e.at}  ${e.kind} · ${e.place}  ${e.user || ""}\n\n${e.trace}`;
+    $("#syTrace").classList.remove("hidden");
+  })));
+  $("#syProc").innerHTML = kv([
+    ["Mode", esc(p.mode) + (p.docker ? " · dans Docker" : "")], ["Version du code", `${v.commit ? "git <b>" + esc(v.commit) + "</b> · " : ""}empreinte <span class="mono">${esc(v.fingerprint)}</span>`],
+    ["Python", esc(p.python)], ["Système", `<span class="small">${esc(p.platform)}</span>`], ["Processus", `n° ${p.pid} · ${p.threads} fils`],
+  ]);
+  const t = st.tables;
+  $("#syStore").innerHTML = kv([
+    ["Base", `${bytes(st.db_bytes)} + journal ${bytes(st.wal_bytes)} · ${st.free_pages_pct} % vide`],
+    ["Écriture", `${esc(st.journal_mode)} · synchronous ${esc(st.synchronous)} · SQLite ${esc(st.sqlite)} · ${st.indexes} index`],
+    ["Fichiers importés", bytes(st.uploads_bytes)], ["Exports", bytes(st.exports_bytes)],
+    ["Disque libre", `${bytes(st.disk_free)} sur ${bytes(st.disk_total)}`],
+    ["Contenu", `${fmt(t.jobs)} fichiers · ${fmt(t.rows)} lignes · ${fmt(t.keywords)} mots-clés · ${fmt(t.audit)} actions journalisées · ${fmt(t.geocache || 0)} adresses géolocalisées en cache`],
+    ["Dossier des données", `<span class="mono small">${esc(st.data_dir)}</span>`],
+  ]);
+  if (full) await fillSysJobs();
+});
+
+async function fillSysJobs() {
+  const jobs = (await api("/api/jobs")).filter((j) => j.analyzed);
+  const sel = $("#syJob");
+  const cur = sel.value || (S.job ? String(S.job.id) : "");
+  sel.innerHTML = jobs.map((j) => `<option value="${j.id}">${esc(j.filename)}</option>`).join("");
+  if (jobs.length) { sel.value = jobs.some((j) => String(j.id) === cur) ? cur : String(jobs[0].id); loadLogic(); }
+}
+
+const bar = (pct, cls = "AFLOU") => pct === null || pct === undefined ? '<span class="muted">—</span>'
+  : `<div style="display:flex;align-items:center;gap:6px"><div style="width:90px;height:8px;background:var(--line);border-radius:4px;overflow:hidden"><div style="width:${pct}%;height:100%;background:var(--${cls === "rev" ? "rev" : cls === "st" ? "muted" : "aflou"})"></div></div><span>${pct} %</span></div>`;
+
+const loadLogic = safe(async () => {
+  const jid = +$("#syJob").value;
+  if (!jid) return;
+  const L = await api(`/api/system/logic?job_id=${jid}`);
+  const j = L.job;
+  const pc = (a, b) => (b ? Math.round(1000 * a / b) / 10 : 0);
+  const st = L.self_test;
+  $("#syLogic").innerHTML = `
+    ${L.advice.map((a) => `<div class="sy-alert ${a.level}">${esc(a.text)}</div>`).join("") || '<div class="sy-alert ok">La logique fonctionne normalement sur ce fichier.</div>'}
+    <div class="kpis" style="margin:10px 0">
+      <div class="kpi AFLOU"><div class="n">${pc(j.auto, j.rows)} %</div><div class="l">décidés par le moteur seul (${fmt(j.auto)})</div></div>
+      <div class="kpi A_VERIFIER"><div class="n">${pc(j.review, j.rows)} %</div><div class="l">encore à vérifier (${fmt(j.review)})</div></div>
+      <div class="kpi"><div class="n">${fmt(j.human)}</div><div class="l">décisions humaines · contrôle en aveugle ${L.qc.n ? L.qc.agree_wilaya + " % d'accord sur " + L.qc.n : "pas encore"}</div></div>
+      <div class="kpi ${st.failures.length ? "A_VERIFIER" : "AFLOU"}"><div class="n">${st.tested - st.failures.length}/${st.tested}</div><div class="l">noms de communes bien reconnus (autotest)</div></div>
+    </div>
+    <div class="grid2">
+      <div>
+        <h3>Chaque indice face aux décisions humaines</h3>
+        <table class="tbl compact"><thead><tr><th>Indice</th><th>Lignes où il propose</th><th>Vérifiées</th><th>Confirmé</th></tr></thead><tbody>
+        ${L.signals.map((x) => `<tr><td>${esc(x.label)}</td><td>${fmt(x.proposed)}</td><td>${fmt(x.checked)}</td><td>${x.checked >= 5 ? bar(x.agree, x.agree < 75 ? "rev" : x.agree < 90 ? "st" : "AFLOU") : `<span class="muted small">${x.checked ? "trop peu" : "—"}</span>`}</td></tr>`).join("")}
+        </tbody></table>
+        <p class="muted small">« Confirmé » : part des dossiers où la personne a choisi ce que l'indice proposait (la wilaya pour l'indice bureau de poste, la commune pour les autres). Ces dossiers sont les cas difficiles : un taux plus bas qu'ailleurs est normal, un taux très bas veut dire que l'indice trompe.</p>
+        <h3>Décisions automatiques revues par une personne</h3>
+        <p>${L.auto_checked.n ? `${fmt(L.auto_checked.n)} revues · ${fmt(L.auto_checked.wilaya_changed)} changées de wilaya · ${fmt(L.auto_checked.commune_changed)} changées de commune` : '<span class="muted">Aucune pour l\'instant (seul l\'administrateur peut rouvrir une décision automatique, dans Résultats).</span>'}</p>
+        <h3>Confiance des décisions automatiques</h3>
+        <p>${["100", "90-99", "70-89", "<70"].map((k) => `<span class="b ${k === "<70" ? "rev" : k === "70-89" ? "st" : "AFLOU"}">${k} : ${fmt(L.confidence[k] || 0)}</span>`).join(" ")}</p>
+        <h3>Comment l'adresse a été lue</h3>
+        <p>${L.methods.map((m) => `<span class="b st">${esc(m.method)} : ${fmt(m.n)}</span>`).join(" ")}</p>
+        ${L.last_run ? `<p class="muted small">Dernière analyse : ${fmt(L.last_run.total / 2)} lignes en ${L.last_run.secs} s (${esc((L.last_run.ended || "").replace("T", " ").slice(0, 16))}).</p>` : ""}
+      </div>
+      <div>
+        <h3>Par statut</h3>
+        <table class="tbl compact"><thead><tr><th>Statut</th><th>Lignes</th><th>Auto</th><th>À vérifier</th><th>Humain</th><th>IA/Géo</th><th>Confiance moy.</th></tr></thead><tbody>
+        ${L.status.map((x) => `<tr><td><span class="b st">${esc(STATUS_LABEL[x.status] || x.status)}</span></td><td>${fmt(x.n)}</td><td>${fmt(x.auto)}</td><td>${x.review ? `<b>${fmt(x.review)}</b>` : 0}</td><td>${fmt(x.human)}</td><td>${fmt(x.machine)}</td><td>${x.conf !== null ? Math.round(x.conf) : "—"}</td></tr>`).join("")}
+        </tbody></table>
+        <h3>Adresses qui bloquent le plus</h3>
+        <p class="muted small">Les 10 premières couvrent ${fmt(L.groups_top10)} dossiers, les 50 premières ${fmt(L.groups_top50)} sur ${fmt(j.review)} à vérifier.</p>
+        <table class="tbl compact">${L.groups.map((g) => `<tr><td class="addr">${esc(g.sample)}</td><td>${fmt(g.n)}</td></tr>`).join("") || '<tr><td class="muted">Plus rien à vérifier.</td></tr>'}</table>
+      </div>
+    </div>
+    <h3>Mots-clés <span class="muted small">(${fmt(L.keywords_total)} enregistrés, s'appliquent à tous les fichiers)</span></h3>
+    ${L.keywords.length ? `<div class="scroll short"><table class="tbl compact"><thead><tr><th>Mot-clé</th><th>→ commune</th><th>Lignes décidées par lui</th><th>Vérifiées</th><th>Contredit</th></tr></thead><tbody>${L.keywords.map((k) =>
+      `<tr><td class="mono">${esc(k.kw)}</td><td>${esc(cname(k.code))}</td><td>${fmt(k.n)}</td><td>${fmt(k.checked)}</td><td>${k.overruled ? `<span class="b ${k.checked >= 3 && k.overruled / k.checked > 0.3 ? "rev" : "st"}">${k.overruled}</span>` : 0}</td></tr>`).join("")}</tbody></table></div>`
+      : '<p class="muted small">Aucun mot-clé n\'a servi sur ce fichier.</p>'}
+    ${st.failures.length ? `<h3>Autotest : noms mal reconnus</h3><table class="tbl compact"><thead><tr><th>Texte</th><th>Attendu</th><th>Obtenu</th><th>Cause</th></tr></thead><tbody>${st.failures.map((f) =>
+      `<tr><td>${esc(f.text)}</td><td>${esc(cname(f.expected))}</td><td>${esc(cname(f.got))}</td><td class="small">${f.keyword ? "mot-clé « " + esc(f.keyword) + " »" : esc(f.method)}</td></tr>`).join("")}</tbody></table>` : ""}`;
+});
+
+async function netTest() {
+  const out = $("#syNetRes");
+  out.textContent = "Mesure en cours…";
+  const rtt = [], srv = [];
+  for (let i = 0; i < 15; i++) {
+    const t0 = performance.now();
+    const r = await fetch("/api/ping", { cache: "no-store" });
+    await r.text();
+    rtt.push(performance.now() - t0);
+    const m = /dur=([\d.]+)/.exec(r.headers.get("Server-Timing") || "");
+    srv.push(m ? +m[1] : 0);
+  }
+  const med = (a) => [...a].sort((x, y) => x - y)[Math.floor(a.length / 2)];
+  const t0 = performance.now();
+  const blob = await (await fetch("/api/system/blob?kb=2048", { cache: "no-store" })).arrayBuffer();
+  const secs = (performance.now() - t0) / 1000;
+  const mbps = (blob.byteLength * 8 / 1e6) / secs;
+  const net = Math.max(0, med(rtt) - med(srv));
+  const verdict = net > 100 ? "réseau lent entre ce poste et le serveur (latence élevée)"
+    : mbps < 20 ? "débit faible : liaison à 10 Mbit/s, Wi-Fi faible ou câble/port défectueux"
+    : "le réseau de ce poste est bon : une lenteur viendrait du serveur (voir Requêtes) ou du navigateur";
+  out.innerHTML = `Aller-retour <b>${Math.round(med(rtt))} ms</b> (dont serveur ${med(srv).toFixed(1)} ms) · débit <b>${Math.round(mbps)} Mbit/s</b> — ${verdict}.`;
+}
+$("#syNet").addEventListener("click", safe(netTest));
+$("#syRefresh").addEventListener("click", () => loadSystem());
+$("#syJob").addEventListener("change", loadLogic);
+$("#syErrClear").addEventListener("click", safe(async () => {
+  if (!confirm("Vider la liste des erreurs ?")) return;
+  await api("/api/system/errors", { method: "DELETE" }); $("#syTrace").classList.add("hidden"); loadSystem(false);
+}));
+$("#syProbe").addEventListener("click", safe(async () => {
+  $("#syProbeRes").textContent = "Test du disque…";
+  const r = await api("/api/system/probe", { method: "POST" });
+  $("#syProbeRes").innerHTML = `Une écriture sûre : <b>${r.full.p50} ms</b> (mode utilisé par l'application : ${r.normal.p50} ms) · lecture ${fmt(r.read_mb_s)} Mo/s. <span class="b ${r.slow ? "rev" : "AFLOU"}" style="white-space:normal">${esc(r.verdict)}</span>`;
+}));
+$("#syOpt").addEventListener("click", safe(async () => {
+  $("#syProbeRes").textContent = "Optimisation…";
+  const r = await api("/api/system/optimize", { method: "POST", json: { vacuum: $("#syVacuum").checked } });
+  $("#syProbeRes").textContent = `Base optimisée en ${r.secs} s.`;
+  loadSystem(false);
 }));

@@ -13,7 +13,7 @@ import os
 import secrets
 import time
 
-from .storage import DATA, connect
+from .storage import DATA, connect, wconnect
 
 MODE = os.environ.get("SEPARATION_MODE", "local").strip().lower()
 SERVER = MODE == "server"
@@ -105,7 +105,7 @@ def too_many_attempts(ip):
 def login(username, password, ip):
     if too_many_attempts(ip):
         return None, "Trop de tentatives. Réessayez dans 10 minutes."
-    with connect() as con:
+    with wconnect() as con:
         r = con.execute("SELECT * FROM users WHERE username=? AND active=1", (username.strip().lower(),)).fetchone()
         if not r or not check_password(password, r["pw"]):
             _attempts.setdefault(ip, []).append(time.time())

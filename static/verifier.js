@@ -4,10 +4,22 @@ const esc = (v) => String(v ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "
 const V = { job: null, queue: [], cur: null, communes: {}, choices: [], busy: false, total0: null };
 const WIL = { AFLOU: "Aflou", LAGHOUAT: "Laghouat" };
 
+/* how long each request takes in this browser, and the server's share: sent every minute so the
+   administrator can tell a slow network from a slow server (no content, only two numbers per request) */
+const RUM = [];
+setInterval(() => {
+  if (!RUM.length) return;
+  const samples = RUM.splice(0, 200);
+  fetch("/api/v/rum", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ samples }) }).catch(() => {});
+}, 60000);
+
 async function api(path, opts = {}) {
   const o = { ...opts };
   if (o.json !== undefined) { o.body = JSON.stringify(o.json); o.headers = { "Content-Type": "application/json" }; delete o.json; }
+  const t0 = performance.now();
   const r = await fetch(path, o);
+  const m = /dur=([\d.]+)/.exec(r.headers.get("Server-Timing") || "");
+  if (m) RUM.push([Math.round(performance.now() - t0), Math.round(+m[1])]);
   if (r.status === 401) { location.href = "/login.html"; throw new Error("Connexion requise"); }
   let d = null;
   try { d = await r.json(); } catch {}

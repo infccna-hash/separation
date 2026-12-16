@@ -4,8 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Séparation Laghouat / Aflou</title>
-<link rel="preconnect" href="https://fonts.googleapis.com">
-<link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600&family=IBM+Plex+Mono:wght@400;500&family=Noto+Naskh+Arabic:wght@400;600&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="vendor/fonts/fonts.css">
 <link rel="stylesheet" href="vendor/leaflet/leaflet.css">
 <link rel="stylesheet" href="style.css">
 </head>
@@ -34,6 +33,7 @@
   <span class="grow"></span>
   <button data-tab="stats" class="hidden" id="tabStats">Statistiques</button>
   <button data-tab="equipe" class="hidden" id="tabEquipe">Équipe</button>
+  <button data-tab="systeme">Système</button>
   <button data-tab="referentiel">Référentiel</button>
   <button data-tab="parametres">Paramètres</button>
 </nav>
@@ -310,6 +310,74 @@
   <div class="card">
     <h2>Activité par jour</h2>
     <div id="stDays"></div>
+  </div>
+</section>
+
+<!-- ============================================================ SYSTEME -->
+<section id="tab-systeme" class="tab">
+  <div class="card">
+    <div class="filters">
+      <b>État de l'application</b>
+      <span class="muted small" id="syVersion"></span>
+      <span class="grow"></span>
+      <label class="small"><input type="checkbox" id="syAuto" checked> actualiser toutes les 10 s</label>
+      <button id="syRefresh">Actualiser</button>
+    </div>
+    <div id="syWarn"></div>
+  </div>
+  <div class="kpis" id="syKpis"></div>
+
+  <div class="card">
+    <h2>Vitesse vue depuis ce poste</h2>
+    <p class="muted small">Sépare le temps du <b>réseau</b> (câbles, Wi-Fi, switch entre ce poste et le serveur) du temps de <b>calcul du serveur</b>. À lancer depuis le poste qui semble lent.</p>
+    <div class="actions"><button class="primary" id="syNet">Tester le réseau</button><span id="syNetRes" class="muted"></span></div>
+  </div>
+
+  <div class="card">
+    <h2>Postes actifs <span class="muted small">(15 dernières minutes)</span></h2>
+    <div class="scroll"><table class="tbl compact" id="syPeople"></table></div>
+    <p class="muted small">« Temps total » est mesuré par le navigateur de chaque poste ; « dont réseau » est ce qui n'est pas du calcul serveur. Un poste avec beaucoup de réseau et peu de serveur a un problème de liaison, pas l'application.</p>
+  </div>
+
+  <div class="card">
+    <h2>Requêtes <span class="muted small">(dernière heure)</span></h2>
+    <div id="sySpark"></div>
+    <div class="scroll short"><table class="tbl compact" id="syRoutes"></table></div>
+    <div id="sySlow"></div>
+  </div>
+
+  <div class="card">
+    <div class="filters"><h2 style="margin:0">Logique de détection</h2><span class="grow"></span><label>Fichier <select id="syJob"></select></label></div>
+    <p class="muted small">Compare chaque indice utilisé par le moteur (code saisi, commune lue dans l'adresse, mot-clé, bureau de poste, IA, géolocalisation) avec ce que les personnes ont réellement décidé. Un indice souvent contredit ne doit pas être accepté en masse.</p>
+    <div id="syLogic"><p class="muted">Choisissez un fichier analysé.</p></div>
+  </div>
+
+  <div class="grid2">
+    <div class="card">
+      <h2>Tâches longues</h2>
+      <div class="scroll short"><table class="tbl compact" id="syTasks"></table></div>
+    </div>
+    <div class="card">
+      <h2>Services externes</h2>
+      <div id="syExt"></div>
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="filters"><h2 style="margin:0">Erreurs</h2><span class="grow"></span><button id="syErrClear">Vider la liste</button></div>
+    <div class="scroll short"><table class="tbl compact" id="syErrors"></table></div>
+    <pre id="syTrace" class="hidden" style="white-space:pre-wrap;font-size:11px;max-height:320px;overflow:auto;background:#f6f7f9;border:1px solid var(--line);border-radius:8px;padding:10px"></pre>
+  </div>
+
+  <div class="card">
+    <h2>Serveur et base de données</h2>
+    <div class="grid2"><div id="syProc"></div><div id="syStore"></div></div>
+    <div class="actions">
+      <button id="syProbe">Tester la vitesse du disque</button>
+      <button id="syOpt">Optimiser la base</button>
+      <label class="small"><input type="checkbox" id="syVacuum"> compacter aussi (plus long, bloque l'application quelques secondes)</label>
+    </div>
+    <div id="syProbeRes" class="muted"></div>
   </div>
 </section>
 

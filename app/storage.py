@@ -42,11 +42,37 @@ ROW_COLS = [
 ]
 
 
-def connect():
-    con = sqlite3.connect(DB_PATH, check_same_thread=False, timeout=30)
+class _WriteConnection(sqlite3.Connection):
+    """Takes the write lock when the block starts (BEGIN IMMEDIATE).
+
+    A transaction that reads first and writes later cannot be upgraded once another user has written in
+    between: SQLite then answers "database is locked" at once instead of waiting. Starting the write
+    transaction up front makes concurrent verifiers queue for a few milliseconds instead of failing."""
+
+    def __enter__(self):
+        self.execute("BEGIN IMMEDIATE")
+        return self
+
+
+def _open(factory=sqlite3.Connection):
+    con = sqlite3.connect(DB_PATH, check_same_thread=False, timeout=30, factory=factory)
     con.row_factory = sqlite3.Row
     con.execute("PRAGMA journal_mode=WAL")
+    # WAL + NORMAL: no disk flush on every small commit (the slow part on Windows / network disks);
+    # the database stays consistent, a power cut can only lose the last second of work.
+    con.execute("PRAGMA synchronous=NORMAL")
+    con.execute("PRAGMA temp_store=MEMORY")
     return con
+
+
+def connect():
+    """Connection for reading (or for a single write statement)."""
+    return _open()
+
+
+def wconnect():
+    """Connection for a block that reads then writes: use as `with wconnect() as con:`."""
+    return _open(_WriteConnection)
 
 
 def init_db():
@@ -93,6 +119,12 @@ def init_db():
             if col not in have:
                 con.execute(f"ALTER TABLE {table} ADD COLUMN {col} {typ}")
         con.execute("CREATE INDEX IF NOT EXISTS rows_addr ON rows(job_id, addr_norm)")
+        # the review queue: records to verify, grouped by identical address
+        con.execute("CREATE INDEX IF NOT EXISTS rows_review ON rows(job_id, needs_review, addr_norm)")
+        con.execute("CREATE INDEX IF NOT EXISTS rows_qc ON rows(job_id, qc_pending)")
+        # everything the summary screen counts, readable without touching the (wide) records
+        con.execute("CREATE INDEX IF NOT EXISTS rows_summary ON rows(job_id, needs_review, status, final_wilaya,"
+                    " final_code, decided_by, ai_code, geo_code)")
 
 
 # ------------------------------------------------------------ JSON files

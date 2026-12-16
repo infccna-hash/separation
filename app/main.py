@@ -13,20 +13,26 @@ from pathlib import Path
 from fastapi import Body, FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
+from starlette.middleware.gzip import GZipMiddleware
 
-from . import ai_deepseek, auth, geo_google, windev
+from . import ai_deepseek, auth, geo_google, monitor, windev
 from .address import AddressFitter, villes_from_data
 from .io_files import read_table, write_dbf, write_excel
 from .matcher import (CODE_SEUL, CONFIRME, CONFLIT, HORS_WILAYA, INCONNU, MEME_WILAYA, ADRESSE_SEULE, Matcher,
                       apply_hints, frequent_unknown_terms, hint_value, learn_hints, learn_terms)
 from .normalize import norm_code, norm_phrase
 from .reference_default import AFLOU, LAGHOUAT, default_reference
-from .storage import (BASE, EXPORTS, ROW_COLS, UPLOADS, connect, get_job, init_db, list_keywords, load_reference,
-                      load_settings, row_to_dict, save_reference, save_settings)
+from .storage import (BASE, DATA as DATA_DIR, EXPORTS, ROW_COLS, UPLOADS, connect, get_job, init_db, list_keywords, load_reference,
+                      load_settings, row_to_dict, save_reference, save_settings, wconnect)
 
 app = FastAPI(title="Séparation Laghouat / Aflou", docs_url=None, redoc_url=None, openapi_url=None)
 init_db()
 auth.init_auth()
+app.add_middleware(GZipMiddleware, minimum_size=1024)   # JSON lists and scripts travel 5-8x smaller on the network
+monitor.init()
+# calls to DeepSeek / Google / OpenStreetMap are timed and counted for the Système page
+ai_deepseek.httpx = monitor.TimedHttpx()
+geo_google.httpx = monitor.TimedHttpx()
 
 # what a verifier may call; everything else under /api is admin-only
 VERIF_OK = (("GET", "/api/me"), ("POST", "/api/logout"), ("GET", "/api/reference"))
@@ -36,19 +42,36 @@ VERIF_OK = (("GET", "/api/me"), ("POST", "/api/logout"), ("GET", "/api/reference
 async def access_control(request: Request, call_next):
     path = request.url.path
     request.state.user = auth.LOCAL_ADMIN
-    if auth.SERVER and path.startswith("/api/") and path != "/api/login":
-        user = auth.user_from_token(request.cookies.get(auth.COOKIE))
-        if not user:
-            return JSONResponse({"detail": "Connexion requise."}, status_code=401)
-        if user["role"] != "admin":
-            ok = path.startswith("/api/v/") or (request.method, path) in VERIF_OK
-            if not ok:
-                return JSONResponse({"detail": "Accès réservé à l'administrateur."}, status_code=403)
-        request.state.user = user
-    resp = await call_next(request)
+    ip = request.client.host if request.client else ""
+    rid = monitor.begin(request.method, path, "")
+    resp = None
+    try:
+        if auth.SERVER and path.startswith("/api/") and path != "/api/login":
+            user = auth.user_from_token(request.cookies.get(auth.COOKIE))
+            if not user:
+                resp = JSONResponse({"detail": "Connexion requise."}, status_code=401)
+            elif user["role"] != "admin" and not (path.startswith("/api/v/") or (request.method, path) in VERIF_OK):
+                resp = JSONResponse({"detail": "Accès réservé à l'administrateur."}, status_code=403)
+            else:
+                request.state.user = user
+        known = path.startswith("/api/") and (not auth.SERVER or request.state.user is not auth.LOCAL_ADMIN)
+        monitor.ACTIVE[rid] = monitor.ACTIVE[rid][:3] + (request.state.user["username"] if known else "",)
+        if resp is None:
+            resp = await call_next(request)
+    except Exception as e:  # noqa: BLE001
+        # answered here (not re-raised): the browser's connection stays usable and the error is kept for Système
+        traceback.print_exc()
+        monitor.record_error("requête", f"{request.method} {monitor.route_of(path)}", request.state.user["username"], e)
+        resp = JSONResponse({"detail": f"Erreur interne : {e}"}, status_code=500)
+    where = "" if path == "/api/v/rum" else "vérification" if path.startswith("/api/v/") else \
+        ("administration" if path.startswith("/api/") else "")
+    ms = monitor.end(rid, resp.status_code, ip, where)
+    resp.headers["Server-Timing"] = f"app;dur={ms:.1f}"
     resp.headers["X-Frame-Options"] = "DENY"
     resp.headers["X-Content-Type-Options"] = "nosniff"
     resp.headers["Referrer-Policy"] = "same-origin"
+    if path.startswith("/vendor/"):
+        resp.headers["Cache-Control"] = "public, max-age=604800"     # Leaflet, fonts: do not ask again for a week
     return resp
 
 
@@ -113,8 +136,20 @@ TASKS = {}          # job_id -> progress dict
 _task_lock = threading.Lock()
 
 
+_matcher_cache = {"key": None, "m": None}
+
+
 def matcher():
-    return Matcher(load_reference(), list_keywords())
+    """The matching engine, rebuilt only when the reference or the keywords change."""
+    from .storage import REF_PATH
+    with connect() as con:
+        kw = tuple(con.execute("SELECT COUNT(*), COALESCE(MAX(id),0), COALESCE(SUM(LENGTH(keyword)+LENGTH(code)),0)"
+                               " FROM keywords").fetchone())
+    key = (REF_PATH.stat().st_mtime_ns if REF_PATH.exists() else 0, kw)
+    if _matcher_cache["key"] != key:
+        _matcher_cache["m"] = Matcher(load_reference(), list_keywords())
+        _matcher_cache["key"] = key
+    return _matcher_cache["m"]
 
 
 def start_task(job_id, kind, fn, *args):
@@ -124,7 +159,10 @@ def start_task(job_id, kind, fn, *args):
             raise HTTPException(409, f"Une tâche est déjà en cours ({t['kind']}).")
         TASKS[job_id] = {"kind": kind, "state": "running", "done": 0, "total": 0, "message": "", "started": datetime.now().isoformat()}
 
+    tid = monitor.task_started(job_id, kind)
+
     def run():
+        t0 = time.time()
         try:
             fn(job_id, TASKS[job_id], *args)
             TASKS[job_id]["state"] = "done"
@@ -132,6 +170,9 @@ def start_task(job_id, kind, fn, *args):
             traceback.print_exc()
             TASKS[job_id]["state"] = "error"
             TASKS[job_id]["message"] = str(e)
+            monitor.record_error("tâche", f"{kind} · fichier {job_id}", "", e)
+        finally:
+            monitor.task_ended(tid, TASKS[job_id], time.time() - t0)
 
     threading.Thread(target=run, daemon=True).start()
     return TASKS[job_id]
@@ -188,27 +229,27 @@ def guess_columns(columns, rows, m: Matcher):
 
 
 def job_summary(job):
+    # one pass over a covering index (several GROUP BYs over the rows themselves took 3-6x longer)
+    stats, wil, communes, by = {}, {}, {}, {}
+    ai_pending = geo_pending = 0
     with connect() as con:
-        stats = {r["status"]: r["n"] for r in con.execute(
-            "SELECT status, COUNT(*) n FROM rows WHERE job_id=? GROUP BY status", (job["id"],))}
-        wil = {}
         for r in con.execute(
-            "SELECT CASE WHEN needs_review=1 THEN 'A_VERIFIER' ELSE COALESCE(NULLIF(final_wilaya,''),'A_VERIFIER') END w,"
-            " COUNT(*) n FROM rows WHERE job_id=? GROUP BY w", (job["id"],)):
-            wil[r["w"]] = r["n"]
-        communes = [dict(r) for r in con.execute(
-            "SELECT final_code code, COUNT(*) n FROM rows WHERE job_id=? AND needs_review=0 AND final_code<>''"
-            " GROUP BY final_code ORDER BY final_code", (job["id"],))]
-        by = {r["decided_by"] or "": r["n"] for r in con.execute(
-            "SELECT decided_by, COUNT(*) n FROM rows WHERE job_id=? GROUP BY decided_by", (job["id"],))}
-        ai_pending = con.execute(
-            "SELECT COUNT(*) FROM rows WHERE job_id=? AND needs_review=1 AND ai_code<>'' AND ai_code IS NOT NULL",
-            (job["id"],)).fetchone()[0]
-        geo_pending = con.execute(
-            "SELECT COUNT(*) FROM rows WHERE job_id=? AND needs_review=1 AND geo_code<>'' AND geo_code IS NOT NULL",
-            (job["id"],)).fetchone()[0]
-    return {"status": stats, "wilaya": wil, "communes": communes, "decided_by": by,
-            "ai_pending": ai_pending, "geo_pending": geo_pending}
+                "SELECT status, needs_review nr, COALESCE(final_wilaya,'') fw, COALESCE(final_code,'') fc,"
+                " COALESCE(decided_by,'') db, (ai_code<>'' AND ai_code IS NOT NULL) ai,"
+                " (geo_code<>'' AND geo_code IS NOT NULL) geo, COUNT(*) n"
+                " FROM rows INDEXED BY rows_summary WHERE job_id=? GROUP BY 1,2,3,4,5,6,7", (job["id"],)):
+            n = r["n"]
+            stats[r["status"]] = stats.get(r["status"], 0) + n
+            w = "A_VERIFIER" if r["nr"] == 1 or not r["fw"] else r["fw"]
+            wil[w] = wil.get(w, 0) + n
+            if r["nr"] == 0 and r["fc"]:
+                communes[r["fc"]] = communes.get(r["fc"], 0) + n
+            by[r["db"]] = by.get(r["db"], 0) + n
+            if r["nr"] == 1:
+                ai_pending += n if r["ai"] else 0
+                geo_pending += n if r["geo"] else 0
+    return {"status": stats, "wilaya": wil, "communes": [{"code": c, "n": communes[c]} for c in sorted(communes)],
+            "decided_by": by, "ai_pending": ai_pending, "geo_pending": geo_pending}
 
 
 def public_job(job):
@@ -346,7 +387,7 @@ def run_analysis(job_id, prog, code_col, addr_cols, id_col, hint_cols):
         for c in recs:
             apply_hints(c, learned, m)
 
-    with connect() as con:
+    with wconnect() as con:
         kept = {r["idx"]: dict(r) for r in con.execute(
             "SELECT idx, final_code, final_wilaya, decided_by, ai_code, ai_conf, ai_reason, geo_lat, geo_lng,"
             " geo_code, geo_label, geo_dist, note, decided_user, addr_edit, addr_edit_user FROM rows WHERE job_id=?",
@@ -428,6 +469,11 @@ FILTERS = {
 }
 
 
+# records still to verify per identical address, computed once per request (was one count per record)
+GROUPS = ("WITH g AS (SELECT addr_norm an, COUNT(*) c FROM rows"
+          " WHERE job_id=? AND needs_review=1 AND addr_norm<>'' GROUP BY addr_norm)")
+
+
 @app.get("/api/jobs/{job_id}/rows")
 def rows(job_id: int, view: str = "review", status: str = "", commune: str = "", q: str = "",
          page: int = 1, size: int = 50, sort: str = "idx"):
@@ -445,14 +491,13 @@ def rows(job_id: int, view: str = "review", status: str = "", commune: str = "",
         args += [f"%{q}%"] * 3
     size = max(10, min(500, size))
     w = " AND ".join(where)
-    grp = ("(SELECT COUNT(*) FROM rows r2 WHERE r2.job_id=rows.job_id AND r2.needs_review=1"
-           " AND r2.addr_norm=rows.addr_norm AND rows.addr_norm<>'')")
-    order = f"{grp} DESC, addr_norm, idx" if sort == "group" else "idx"
+    order = "same_count DESC, addr_norm, idx" if sort == "group" else "idx"
     with connect() as con:
         total = con.execute(f"SELECT COUNT(*) FROM rows WHERE {w}", args).fetchone()[0]
         items = [row_to_dict(r) for r in con.execute(
-            f"SELECT *, {grp} AS same_count FROM rows WHERE {w} ORDER BY {order} LIMIT ? OFFSET ?",
-            args + [size, (page - 1) * size])]
+            f"{GROUPS} SELECT rows.*, COALESCE(g.c, 0) AS same_count FROM rows LEFT JOIN g ON g.an=rows.addr_norm"
+            f" WHERE {w} ORDER BY {order} LIMIT ? OFFSET ?",
+            [job_id] + args + [size, (page - 1) * size])]
     return {"total": total, "page": page, "size": size, "items": items, "addr_max": _addr_max()}
 
 
@@ -489,7 +534,7 @@ def decide(job_id: int, request: Request, payload: dict = Body(...)):
         wil = by_code[code]["wilaya"]
     else:
         raise HTTPException(400, "Commune inconnue.")
-    with connect() as con:
+    with wconnect() as con:
         for i in idxs:
             prev = con.execute("SELECT * FROM rows WHERE job_id=? AND idx=?", (job_id, i)).fetchone()
             con.execute("UPDATE rows SET final_code=?, final_wilaya=?, decided_by='MANUEL', needs_review=0,"
@@ -527,7 +572,7 @@ def accept(job_id: int, payload: dict = Body(...)):
     ref = load_reference()
     wil = {c["code"]: c["wilaya"] for c in ref["communes"]}
     n = 0
-    with connect() as con:
+    with wconnect() as con:
         if source == "ai":
             rs = con.execute("SELECT idx, ai_code c FROM rows WHERE job_id=? AND needs_review=1 AND ai_code<>''"
                              " AND ai_conf>=?", (job_id, min_conf)).fetchall()
@@ -579,7 +624,7 @@ def run_ai(job_id, prog, scope, limit):
         chunk = uniq[k:k + bs]
         items = [{"i": g[0]["idx"], "code_saisi": g[0]["code_raw"], "adresse": g[0]["address"][:300]} for g in chunk]
         res = ai_deepseek.classify_batch(s, ref, kws, items)
-        with connect() as con:
+        with wconnect() as con:
             for g in chunk:
                 a_ = res.get(g[0]["idx"]) or {"code": "", "conf": 0, "reason": "pas de réponse"}
                 for r in g:
@@ -1170,32 +1215,43 @@ def v_next(job_id: int, request: Request, n: int = 5):
     sc, args = _scope_sql(user)
     n = max(1, min(20, n))
     now = time.time()
-    grp = ("(SELECT COUNT(*) FROM rows r2 WHERE r2.job_id=rows.job_id AND r2.needs_review=1"
-           " AND r2.addr_norm=rows.addr_norm AND rows.addr_norm<>'')")
     with connect() as con:
-        # release my old claims, then claim the next records nobody else is looking at
-        con.execute("UPDATE rows SET claimed_by=NULL WHERE job_id=? AND claimed_by=?", (job_id, me))
+        # the next records nobody else is looking at (my own earlier claims are released below)
         rs = con.execute(
-            f"SELECT *, {grp} AS same_count FROM rows WHERE job_id=? AND needs_review=1{sc}{NOT_DIS}"
-            " AND (claimed_by IS NULL OR claimed_at<?)"
+            f"{GROUPS} SELECT rows.*, COALESCE(g.c, 1) AS same_count FROM rows LEFT JOIN g ON g.an=rows.addr_norm"
+            f" WHERE job_id=? AND needs_review=1{sc}{NOT_DIS}"
+            " AND (claimed_by IS NULL OR claimed_by=? OR claimed_at<?)"
             " AND idx NOT IN (SELECT idx FROM skips WHERE job_id=? AND user=?)"
-            f" ORDER BY {grp} DESC, addr_norm, idx LIMIT ?",
-            [job_id, *args, now - CLAIM_SECONDS, job_id, me, n]).fetchall()
+            " ORDER BY same_count DESC, addr_norm, idx LIMIT ?",
+            [job_id, job_id, *args, me, now - CLAIM_SECONDS, job_id, me, n * 2]).fetchall()
         # blind double-check: decisions of colleagues drawn for control, never shown with their answer
         qc = con.execute(
             f"SELECT *, 1 AS same_count FROM rows WHERE job_id=? AND qc_pending=1 AND decided_user<>? AND decided_user<>''{sc}"
-            " AND (claimed_by IS NULL OR claimed_at<?)"
+            " AND (claimed_by IS NULL OR claimed_by=? OR claimed_at<?)"
             " AND idx NOT IN (SELECT idx FROM skips WHERE job_id=? AND user=?)"
             " ORDER BY decided_at LIMIT ?",
-            [job_id, me, *args, now - CLAIM_SECONDS, job_id, me, max(1, n // 4) if rs else n]).fetchall()
-        items = [dict(r) for r in rs]
-        for k, q in enumerate(qc):                      # spread them through the batch
-            items.insert(min(len(items), 2 + k * 3), dict(q))
-        items = items[:n] if rs else items
-        for r in items:
-            con.execute("UPDATE rows SET claimed_by=?, claimed_at=? WHERE job_id=? AND idx=?", (me, now, job_id, r["idx"]))
+            [job_id, me, *args, me, now - CLAIM_SECONDS, job_id, me, max(1, n // 4) if rs else n]).fetchall()
         left = con.execute(f"SELECT COUNT(*) FROM rows WHERE job_id=? AND needs_review=1{sc}{NOT_DIS}",
                            [job_id, *args]).fetchone()[0]
+    items = [dict(r) for r in rs]
+    qc_items = [dict(q) for q in qc]
+    with wconnect() as con:
+        # release my old claims, then claim; a record a colleague claimed a moment ago is left to him
+        con.execute("UPDATE rows SET claimed_by=NULL WHERE job_id=? AND claimed_by=?", (job_id, me))
+        got = []
+        for r in items:
+            if len(got) >= n - (min(len(qc_items), max(1, n // 4)) if items else 0):
+                break
+            if con.execute("UPDATE rows SET claimed_by=?, claimed_at=? WHERE job_id=? AND idx=? AND needs_review=1"
+                           " AND (claimed_by IS NULL OR claimed_at<?)",
+                           (me, now, job_id, r["idx"], now - CLAIM_SECONDS)).rowcount:
+                got.append(r)
+        got_qc = [q for q in qc_items if con.execute(
+            "UPDATE rows SET claimed_by=?, claimed_at=? WHERE job_id=? AND idx=? AND (claimed_by IS NULL OR claimed_at<?)",
+            (me, now, job_id, q["idx"], now - CLAIM_SECONDS)).rowcount]
+    items = got
+    for k, q in enumerate(got_qc):                      # spread them through the batch
+        items.insert(min(len(items), 2 + k * 3), q)
     amax = _addr_max()
     fitter = AddressFitter(matcher(), amax)
     return {"items": [_v_item(r, job.get("id_col"), _addr_col(job), fitter, amax) for r in items],
@@ -1219,7 +1275,7 @@ def v_decide(job_id: int, request: Request, payload: dict = Body(...)):
     sc, args = _scope_sql(user)
     ref = load_reference()
     wil_of = {c["code"]: c["wilaya"] for c in ref["communes"]}
-    with connect() as con:
+    with wconnect() as con:
         r = con.execute(f"SELECT * FROM rows WHERE job_id=? AND idx=? AND ((needs_review=1{NOT_DIS}) OR"
                         f" (qc_pending=1 AND decided_user<>? AND decided_user<>'')){sc}",
                         [job_id, idx, me, *args]).fetchone()
@@ -1301,7 +1357,7 @@ def v_undo(job_id: int, request: Request, payload: dict = Body(...)):
     _open_job(job_id)
     me = request.state.user["username"]
     idx = int(payload.get("idx", -1))
-    with connect() as con:
+    with wconnect() as con:
         r = con.execute("SELECT * FROM rows WHERE job_id=? AND idx=? AND decided_user=? AND decided_by='MANUEL'",
                         (job_id, idx, me)).fetchone()
         if not r:
@@ -1465,6 +1521,250 @@ def stats_users(job_id: int = 0):
     }
 
 
+# ------------------------------------------------------------------ Système: how the app runs inside
+AUTO_STATUSES = (CONFIRME, CODE_SEUL, MEME_WILAYA, ADRESSE_SEULE, HORS_WILAYA, "INDICE")
+
+
+@app.get("/api/ping")
+def ping():
+    return {"ok": True}
+
+
+@app.get("/api/system/blob")
+def system_blob(kb: int = 256):
+    """Random bytes (cannot be compressed) to measure the network speed from the browser."""
+    from fastapi.responses import Response
+    import os as _os
+    return Response(_os.urandom(max(16, min(4096, kb)) * 1024), media_type="application/octet-stream",
+                    headers={"Cache-Control": "no-store"})
+
+
+@app.post("/api/v/rum")
+def browser_timings(request: Request, payload: dict = Body(...)):
+    """Each browser sends the time its requests took, and the server's share of it: the rest is the network."""
+    monitor.browser_timing(who(request), payload.get("samples") or [])
+    return {"ok": True}
+
+
+def _warnings(proc, store, reqs, people, ext, tasks):
+    w = []   # (level, text)  level: bad | warn | info
+
+    def add(level, text):
+        w.append({"level": level, "text": text})
+
+    if store["disk_free"] < 2 * 1024 ** 3 or store["disk_free"] < 0.05 * store["disk_total"]:
+        add("bad", f"Espace disque faible : {store['disk_free'] // 1024 ** 2} Mo libres. Supprimez d'anciens exports ou fichiers.")
+    if store["wal_bytes"] > 64 * 1024 ** 2:
+        add("warn", f"Journal de la base volumineux ({store['wal_bytes'] // 1024 ** 2} Mo) : cliquez « Optimiser la base ».")
+    if store["free_pages_pct"] > 25 and store["db_bytes"] > 50 * 1024 ** 2:
+        add("info", f"{store['free_pages_pct']} % de la base est de l'espace vide (fichiers supprimés) : « Optimiser » avec compactage le récupère.")
+    if reqs["errors_5xx"]:
+        add("bad", f"{reqs['errors_5xx']} erreur(s) serveur dans la dernière heure — voir « Erreurs » plus bas.")
+    for r in reqs["routes"]:
+        if r["n"] >= 10 and r["p95"] and r["p95"] > 1500 and r["route"] != "pages et fichiers":
+            add("warn", f"{r['method']} {r['route']} est lent : 95 % des appels sous {r['p95']} ms (médiane {r['p50']} ms, {r['n']} appels).")
+    for p_ in people:
+        if p_["rum_n"] >= 20 and p_["net_p50"] is not None and p_["net_p50"] > 250:
+            add("warn", f"Réseau lent pour {p_['display']} ({p_['ip']}) : {p_['net_p50']} ms de transport par requête en médiane, "
+                        "alors que le serveur répond vite. Câble, Wi-Fi ou équipement entre ce poste et le serveur.")
+    for e in ext:
+        if e["calls"] >= 5 and e["errors"] / e["calls"] > 0.2:
+            add("warn", f"{e['service']} : {e['errors']} échecs sur {e['calls']} appels. Dernier : {e['last_error']}")
+    if proc["rss"] and proc["rss"] > 1.5 * 1024 ** 3:
+        add("warn", f"L'application utilise {proc['rss'] // 1024 ** 2} Mo de mémoire.")
+    for t in tasks:
+        if t.get("state") == "running" and t.get("secs") and t["secs"] > 1800:
+            add("warn", f"La tâche « {t['kind']} » tourne depuis {int(t['secs'] // 60)} min.")
+    if auth.SERVER and (DATA_DIR / "admin_password.txt").exists():
+        add("bad", "Le fichier data/admin_password.txt (mot de passe initial) existe encore : supprimez-le.")
+    if auth.SERVER and not auth.HTTPS:
+        add("info", "Connexion sans HTTPS : les mots de passe circulent en clair sur le réseau local (voir Caddy dans le README).")
+    if not auth.SERVER:
+        add("info", "Mode poste local : pas de connexion, l'application n'est joignable que depuis cet ordinateur.")
+    return w
+
+
+@app.get("/api/system")
+def system_view():
+    users = {u["username"]: u for u in auth.list_users()} if auth.SERVER else {}
+    proc = monitor.process_view("serveur" if auth.SERVER else "poste local")
+    store = monitor.storage_view()
+    reqs = monitor.requests_view()
+    people = monitor.people_view(users)
+    ext = monitor.external_view()
+    with connect() as con:
+        tasks = [dict(r) for r in con.execute(
+            "SELECT t.*, j.filename FROM task_log t LEFT JOIN jobs j ON j.id=t.job_id ORDER BY t.id DESC LIMIT 20")]
+        errors = [dict(r) for r in con.execute(
+            "SELECT id, at, kind, place, user, message FROM errors ORDER BY id DESC LIMIT 30")]
+        err24 = con.execute("SELECT COUNT(*) FROM errors WHERE at >= ?",
+                            (datetime.fromtimestamp(time.time() - 86400).isoformat(timespec="seconds"),)).fetchone()[0]
+        sessions = con.execute("SELECT COUNT(*) FROM sessions WHERE expires>?", (time.time(),)).fetchone()[0] \
+            if auth.SERVER else 0
+    for t in tasks:
+        if t["state"] == "running":
+            live = TASKS.get(t["job_id"]) or {}
+            t.update(done=live.get("done"), total=live.get("total"), message=live.get("message"),
+                     secs=round(time.time() - datetime.fromisoformat(t["started"]).timestamp()))
+        if t.get("secs") and t.get("total") and t["kind"] == "analyse":
+            t["rate"] = round(t["total"] / 2 / max(0.1, t["secs"]))     # records per second
+    return {"process": proc, "storage": store, "requests": reqs, "people": people, "external": ext,
+            "tasks": tasks, "errors": errors, "errors_24h": err24, "sessions": sessions,
+            "warnings": _warnings(proc, store, reqs, people, ext, tasks)}
+
+
+@app.get("/api/system/errors/{eid}")
+def system_error(eid: int):
+    with connect() as con:
+        r = con.execute("SELECT * FROM errors WHERE id=?", (eid,)).fetchone()
+    if not r:
+        raise HTTPException(404, "Erreur introuvable.")
+    return dict(r)
+
+
+@app.delete("/api/system/errors")
+def system_errors_clear():
+    with connect() as con:
+        n = con.execute("DELETE FROM errors").rowcount
+    return {"deleted": n}
+
+
+@app.post("/api/system/probe")
+def system_probe():
+    return monitor.disk_probe()
+
+
+@app.post("/api/system/optimize")
+def system_optimize(payload: dict = Body(default={})):
+    if any(t.get("state") == "running" for t in TASKS.values()):
+        raise HTTPException(409, "Une tâche est en cours : réessayez quand elle est finie.")
+    return {"secs": monitor.optimize(bool(payload.get("vacuum")))}
+
+
+@app.get("/api/system/logic")
+def system_logic(job_id: int):
+    """Is the matching logic doing its job on this file? Compares each signal with what people decided."""
+    job = _job(job_id)
+    if not job["analyzed"]:
+        raise HTTPException(400, "Fichier pas encore analysé.")
+    ref = load_reference()
+    valid = {c["code"] for c in ref["communes"]}
+    with connect() as con:
+        total = con.execute("SELECT COUNT(*) FROM rows WHERE job_id=?", (job_id,)).fetchone()[0]
+        status = [dict(r) for r in con.execute(
+            "SELECT status, COUNT(*) n, SUM(needs_review=1) review, SUM(decided_by='AUTO' AND needs_review=0) auto,"
+            " SUM(decided_by='MANUEL') human, SUM(decided_by IN ('IA','GEO')) machine, AVG(confidence) conf"
+            " FROM rows WHERE job_id=? GROUP BY status ORDER BY n DESC", (job_id,))]
+        methods = [dict(r) for r in con.execute(
+            "SELECT COALESCE(NULLIF(det_method,''),'aucune') method, COUNT(*) n FROM rows WHERE job_id=?"
+            " GROUP BY 1 ORDER BY n DESC", (job_id,))]
+        conf = dict(con.execute(
+            "SELECT CASE WHEN confidence>=100 THEN '100' WHEN confidence>=90 THEN '90-99' WHEN confidence>=70 THEN '70-89'"
+            " ELSE '<70' END b, COUNT(*) FROM rows WHERE job_id=? AND needs_review=0 AND decided_by='AUTO' GROUP BY b",
+            (job_id,)).fetchall())
+        human = [dict(r) for r in con.execute(
+            "SELECT final_code, final_wilaya, code_norm, det_code, det_keyword, det_method, hint_code, hint_wilaya,"
+            " ai_code, geo_code, status FROM rows WHERE job_id=? AND decided_by='MANUEL' AND needs_review=0", (job_id,))]
+        kw = [dict(r) for r in con.execute(
+            "SELECT det_keyword kw, det_code code, COUNT(*) n, SUM(needs_review=1) review,"
+            " SUM(decided_by='MANUEL' AND needs_review=0) checked,"
+            " SUM(decided_by='MANUEL' AND needs_review=0 AND final_code<>det_code) overruled"
+            " FROM rows WHERE job_id=? AND det_method='mot-cle' AND det_keyword<>'' GROUP BY det_keyword, det_code"
+            " ORDER BY overruled DESC, n DESC", (job_id,))]
+        groups = [dict(r) for r in con.execute(
+            "SELECT addr_norm, MIN(address) sample, COUNT(*) n FROM rows WHERE job_id=? AND needs_review=1 AND addr_norm<>''"
+            " GROUP BY addr_norm ORDER BY n DESC LIMIT 50", (job_id,))]
+        review = con.execute("SELECT COUNT(*) FROM rows WHERE job_id=? AND needs_review=1", (job_id,)).fetchone()[0]
+        # automatic decisions that a person later looked at: how many did they change?
+        auto_checked = con.execute(
+            "SELECT COUNT(DISTINCT idx), COUNT(DISTINCT CASE WHEN COALESCE(prev_wilaya,'')<>COALESCE(wilaya,'') THEN idx END),"
+            " COUNT(DISTINCT CASE WHEN COALESCE(prev_code,'')<>COALESCE(code,'') THEN idx END)"
+            f" FROM audit WHERE job_id=? AND action IN ('decide','decide_same') AND prev_status IN ({','.join('?' * len(AUTO_STATUSES))})"
+            " AND COALESCE(prev_code,'')<>'' ", (job_id, *AUTO_STATUSES)).fetchone()
+        qc = con.execute("SELECT COUNT(*), SUM(agree_wilaya), SUM(agree_commune) FROM qc_checks WHERE job_id=?",
+                         (job_id,)).fetchone()
+        last_run = con.execute("SELECT secs, total, ended FROM task_log WHERE job_id=? AND kind='analyse' AND state='done'"
+                               " ORDER BY id DESC LIMIT 1", (job_id,)).fetchone()
+
+    # each signal against people's decisions
+    def sig(name, label, pick, compare="code"):
+        n = ok = 0
+        for h in human:
+            v = pick(h)
+            if not v:
+                continue
+            n += 1
+            ok += int((h["final_wilaya"] if compare == "wilaya" else h["final_code"]) == v)
+        return {"signal": name, "label": label, "checked": n, "agree": _pct(ok, n)}
+
+    signals = [
+        sig("code", "Code commune saisi", lambda h: h["code_norm"] if h["code_norm"] in valid else ""),
+        sig("adresse", "Commune lue dans l'adresse", lambda h: h["det_code"] if h["det_method"] != "mot-cle" else ""),
+        sig("mot-cle", "Mot-clé", lambda h: h["det_code"] if h["det_method"] == "mot-cle" else ""),
+        sig("indice", "Indice (bureau de poste…) → wilaya", lambda h: h["hint_wilaya"], "wilaya"),
+        sig("ia", "Suggestion IA", lambda h: h["ai_code"]),
+        sig("geo", "Géolocalisation", lambda h: h["geo_code"]),
+    ]
+    with connect() as con:
+        proposed = con.execute(
+            "SELECT SUM(code_norm<>''), SUM(det_code<>'' AND det_method<>'mot-cle'), SUM(det_method='mot-cle'),"
+            " SUM(hint_wilaya<>''), SUM(ai_code<>''), SUM(geo_code<>'') FROM rows WHERE job_id=?", (job_id,)).fetchone()
+    for s_, n in zip(signals, proposed):
+        s_["proposed"] = n or 0
+
+    # does the engine still recognise every commune from its own names? (a bad keyword can hijack a name)
+    m = matcher()
+    self_test = []
+    for c in ref["communes"]:
+        for text in [c.get("name_fr"), c.get("name_ar"), *(c.get("variants") or [])[:2]]:
+            if not text:
+                continue
+            d = m.detect(text)
+            if d["code"] != c["code"]:
+                self_test.append({"text": text, "expected": c["code"], "got": d["code"] or "—",
+                                  "keyword": d.get("keyword") or "", "method": d["method"]})
+    tested = sum(len([t for t in [c.get("name_fr"), c.get("name_ar"), *(c.get("variants") or [])[:2]] if t])
+                 for c in ref["communes"])
+
+    top10 = sum(g["n"] for g in groups[:10])
+    top50 = sum(g["n"] for g in groups)
+    advice = []
+    auto_n = sum(x["auto"] or 0 for x in status)
+    if total and review / total > 0.25:
+        advice.append(("warn", f"{_pct(review, total)} % des dossiers restent à vérifier à la main. Ajoutez des mots-clés "
+                               "(onglet 4) ou cochez une colonne indice (bureau de poste) et relancez l'analyse."))
+    if top50 and review and top50 / review > 0.3:
+        advice.append(("info", f"Les 50 adresses les plus fréquentes couvrent {_pct(top50, review)} % de ce qui reste : "
+                               "décidez-les d'abord (une décision vaut pour toutes les lignes identiques)."))
+    for s_ in signals:
+        if s_["checked"] >= 30 and s_["agree"] is not None and s_["agree"] < 75:
+            advice.append(("warn", f"« {s_['label']} » n'est confirmé par les vérificateurs que dans {s_['agree']} % des cas "
+                                   f"({s_['checked']} décisions) : ne l'acceptez pas en masse."))
+    bad_kw = [k for k in kw if (k["checked"] or 0) >= 3 and k["overruled"] / k["checked"] > 0.3]
+    if bad_kw:
+        advice.append(("bad", "Mots-clés souvent contredits par les vérificateurs : " +
+                       ", ".join(f"« {k['kw']} » → {k['code']} ({k['overruled']}/{k['checked']})" for k in bad_kw[:6]) +
+                       ". Corrigez ou supprimez-les puis relancez l'analyse."))
+    if self_test:
+        advice.append(("bad", f"{len(self_test)} nom(s) de commune ne sont plus reconnus correctement (voir l'autotest) : "
+                              "souvent un mot-clé trop large."))
+    if auto_checked[0] >= 20 and auto_checked[1] / auto_checked[0] > 0.05:
+        advice.append(("warn", f"Sur {auto_checked[0]} décisions automatiques revues par une personne, {auto_checked[1]} ont changé "
+                               "de wilaya : vérifiez par sondage les statuts concernés avant l'export."))
+    return {
+        "job": {"id": job_id, "filename": job["filename"], "rows": total, "review": review, "auto": auto_n,
+                "human": len(human), "hint_cols": job.get("hint_cols") or [], "hint_stats": {k: v.get("count") for k, v in (job.get("hint_stats") or {}).items()}},
+        "status": status, "methods": methods, "confidence": conf, "signals": signals, "keywords": kw[:40],
+        "keywords_total": len(list_keywords()),
+        "groups": groups[:15], "groups_top10": top10, "groups_top50": top50,
+        "auto_checked": {"n": auto_checked[0], "wilaya_changed": auto_checked[1], "commune_changed": auto_checked[2]},
+        "qc": {"n": qc[0], "agree_wilaya": _pct(qc[1] or 0, qc[0]), "agree_commune": _pct(qc[2] or 0, qc[0])},
+        "self_test": {"tested": tested, "failures": self_test[:30]},
+        "last_run": dict(last_run) if last_run else None,
+        "advice": [{"level": a, "text": t} for a, t in advice],
+    }
+
+
 # ------------------------------------------------------------------ static UI
 @app.get("/")
 def home(request: Request):
@@ -1482,5 +1782,5 @@ app.mount("/", StaticFiles(directory=BASE / "static", html=True), name="static")
 
 @app.exception_handler(Exception)
 async def all_errors(request, exc):  # noqa: ARG001
-    traceback.print_exc()
+    traceback.print_exc()     # also kept for the Système page (recorded by the middleware)
     return JSONResponse({"detail": str(exc)}, status_code=500)
